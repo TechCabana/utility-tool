@@ -352,3 +352,40 @@ def test_the_fixture_puts_the_app_state_and_the_scheduler_where_it_says(ui):
     check_inside(fs_utils.app_dir(), tempfile.gettempdir(), "app_dir()")
     check_inside(jobs_store.JOBS_FILE, ui.root, "the jobs file")
     assert backup_utils.load_jobs() == []          # a fresh, empty jobs file
+
+
+def test_the_registry_snapshot_sees_a_changed_value_not_only_a_new_key(monkeypatch):
+    """Review gate, batch 8: a native QSettings writes VALUES into keys that already
+    exist, so the teardown's registry snapshot must change when only a value does.
+    A fake `winreg` (never the real registry) holds one key with one value."""
+    import types
+    import ui_harness
+    top, legacy = "Software\\TechCabana", "Software\\TechCabana\\UtilityTool"
+    tree = {top: ({"geometry": ("old", 3)}, ["UtilityTool"]),
+            legacy: ({"ui/theme": ("dark", 1)}, [])}
+
+    class Key:
+        def __init__(self, path):
+            if path not in tree:
+                raise FileNotFoundError(path)
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    fake = types.SimpleNamespace(
+        HKEY_CURRENT_USER=object(),
+        OpenKey=lambda _root, path: Key(path),
+        QueryInfoKey=lambda key: (len(tree[key.path][1]), len(tree[key.path][0]), 0),
+        EnumKey=lambda key, i: tree[key.path][1][i],
+        EnumValue=lambda key, i: (lambda item: (item[0], item[1][0], item[1][1]))(
+            sorted(tree[key.path][0].items())[i]))
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(ui_harness.os, "name", "nt")
+    before = ui_harness.registry_subkeys()
+    tree[legacy][0]["ui/theme"] = ("light", 1)   # a value changes, no key is added
+    after = ui_harness.registry_subkeys()
+    assert before is not None and before != after

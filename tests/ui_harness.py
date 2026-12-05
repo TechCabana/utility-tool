@@ -153,15 +153,28 @@ def snapshot_real_folders() -> dict:
 
 
 def registry_subkeys():
-    """Names of the subkeys under HKCU\\Software\\TechCabana (Windows), a sorted
-    list; None where there is no registry or the key does not exist."""
+    """Everything under HKCU\\Software\\TechCabana (Windows): every subkey, at any
+    depth, with every value's name, type and data, as a sorted list; None where
+    there is no registry or the key does not exist. Values, not only key names: a
+    native `QSettings(org, app)` writes VALUES into keys that already exist (the
+    legacy UtilityTool ones), which a names-only listing cannot see (review gate,
+    batch 8)."""
     if os.name != "nt":
         return None
     import winreg
+
+    def walk(path):
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            subkeys, values, _ = winreg.QueryInfoKey(key)
+            found = [(path, None, None, None)]
+            for i in range(values):
+                name, data, kind = winreg.EnumValue(key, i)
+                found.append((path, name, kind, repr(data)))
+            for i in range(subkeys):
+                found.extend(walk(path + "\\" + winreg.EnumKey(key, i)))
+            return found
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software\\TechCabana") as key:
-            count = winreg.QueryInfoKey(key)[0]
-            return sorted(winreg.EnumKey(key, i) for i in range(count))
+        return sorted(walk("Software\\TechCabana"), key=repr)
     except FileNotFoundError:
         return None
 
