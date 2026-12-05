@@ -68,7 +68,8 @@ def status_label(row):
     """The one Status* label of a JobRow."""
     from PySide6 import QtWidgets
     found = [label for label in row.findChildren(QtWidgets.QLabel)
-             if label.objectName().startswith("Status")]
+             if label.objectName().startswith("Status")
+             and label.property("chip") != "protection"]
     assert len(found) == 1, [(l.objectName(), l.text()) for l in found]
     return found[0]
 

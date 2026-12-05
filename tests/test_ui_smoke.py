@@ -172,6 +172,11 @@ def test_adding_a_job_and_running_it_ends_with_a_verified_version_and_an_ok_row(
         ok_cells = [l for l in labels if l.text() == "OK"]
         assert len(ok_cells) == 1 and ok_cells[0].objectName() == "StatusOk"
         assert not any(l.objectName() in ("StatusError", "StatusWarn") for l in labels)
+        # Card yKqZkEXM: the Protection chip, judged from the version data the real
+        # worker read after the run. A manual job is Protected in the neutral style.
+        chips = [l for l in labels if l.property("chip") == "protection"]
+        assert len(chips) == 1 and (chips[0].text(), chips[0].objectName()) == ("Protected", "Hint")
+        assert "manual backups are run by you" in chips[0].toolTip()
     ui.run(scenario)
 
     # A manual job never reaches the scheduler beyond "make sure no task exists":

@@ -308,6 +308,31 @@ verified one. A close that comes
 after the copy was checked and kept, while older versions are being removed, waits for that
 step to finish and records the backup as made.
 
+**One protection status per backup.** The Backup page's **Protection** column answers "is my
+data protected right now?" with one word and, on hover, one plain sentence saying why; the
+**Status** column beside it still says what the last run did ("OK, 1 skipped", "Cancelled").
+They can differ, which is the point: a daily job that last ran ten days ago reads
+"Status: OK" and "Protection: Overdue". The words come from one function
+(`utils/status.py`, `job_status`), which the other screens are meant to read too.
+
+| Protection | Meaning |
+| --- | --- |
+| **Protected** (green) | The last good backup is inside its schedule and its manifest says it was checked. A **manual-only** job is also "Protected" when checked, in the neutral style, and its sentence says how old the backup is: nobody schedules it, so it is never Overdue. |
+| **Overdue** (amber) | A scheduled job whose last good backup is older than its interval plus a grace period, with how long past due and the date of that backup. |
+| **Failed** (red) | The last attempt failed or was interrupted, with the reason; the sentence also says when the last good backup was. |
+| **Not verified** (amber) | The newest backup has no completed check (verification is off for the job, or it predates checksum lists), so it may not restore. |
+| **Never run** (neutral) | No backup has finished yet. |
+| **Waiting for drive** (amber) | The last attempt failed only because the backup drive was not connected (`target_unavailable`): normal for a removable drive, so not red. A full drive, a path that is too long, a different drive in its place, or a vanished source stay Failed. |
+| **Running** (neutral) | A backup is under way now. |
+
+"Overdue" means more than one **interval** (a day for daily, seven days for weekly) plus a
+**grace** of the larger of two hours and a tenth of the interval, so a daily job turns
+Overdue 26 h 24 min after its last good backup and a weekly one after 7 d 16 h 48 min; a
+laptop that was asleep at 20:00 and catches up at logon is not flagged in between. The last
+good backup time is the job's `last_finished_utc` (the checksum list's own finish time when
+that is missing, the last run time for a job from an older build). A run you cancelled does
+not change any of this: the job is judged as if it had not happened, with one added sentence.
+
 ---
 
 ## Architecture
@@ -471,6 +496,7 @@ One JSON file (`backup_jobs.json`) holding a list of jobs, in the shape
 | `target_volume` | string | The target drive's volume id, recorded on save or first run; a run onto a different drive is refused |
 | `verify` | string | `full` (default: re-read every copied file), `quick` (all sizes, a sample of hashes) or `off`; a missing or unknown value runs as `full` |
 | `last_result` | string | The last run's real outcome: `ok`, `ok_skipped`, `ok_changed`, `ok_links` or `ok_pruning_held` (all successes; a run that left several things behind stores the highest-ranked one: pruning held, then skipped, changed, shortcuts), `cancelled` (a run the person stopped, by closing the app mid-run or through the abort the Backup tab's worker raises: not a success and not a failure, and it writes no version; a job saved by an older build holds `failed: Backup cancelled` for the same thing and is displayed as Cancelled without its file being rewritten), `failed: <message>`, or `interrupted: started <time> and never finished` (a run that began and was killed or crashed before it recorded a result; `last_run` is then when it began). The word is the headline; `last_skipped`, `last_changed`, `last_links` and `last_pruning_held` below carry every count and name. Jobs saved by older builds hold a plain `ok` beside those fields and display the same |
+| `last_cause` | string | Why the last run failed, as the engine's own code (`no_space`, `target_unavailable`, `path_too_long`, `file_too_large`, `no_permission`, `target_write_failed`, `source_unavailable`, `source_incomplete`); `""` after an ok or a cancelled run, and for a failure that had no code. Only a failed run stores one; saving the job form never touches it. `target_unavailable` (the backup drive was not connected) is what makes the Protection column read "Waiting for drive". A job from an older build has no such field: a stored message that is exactly the engine's own "drive not connected" sentence is read the same way, and nothing else is guessed |
 | `running` | object | Present only while a run is under way, or after one died: `{since, pid, start_time, stamp, token}`, written just before copying and removed when the run records its outcome. A marker whose process is gone is shown as "Interrupted" and recorded as `interrupted` in `last_result` and the run log. Do not edit it by hand |
 | `last_skipped`, `last_skipped_sample` | int, list | Files the last run could not read, and up to five of their names; 0 and empty after a clean, a failed or a cancelled run |
 | `last_changed`, `last_changed_sample` | int, list | Files the last run kept although they were still changing while they were copied (marked `"changed": true` in the checksum list), and up to five of their paths from the source root; 0 and empty after a clean, a failed or a cancelled run |
@@ -523,6 +549,7 @@ utility-tool/
 │   ├── restore_test.py     test restore: restore a random sample to a temp folder, re-read it, compare with the manifest
 │   ├── runner.py           run_job and changes-since
 │   ├── runlog.py           per-job run log, one JSON line per run, newest 200 kept
+│   ├── status.py           one protection status per job (Protected, Overdue, Failed, ...), the schedule's "due" rule, plain-language durations
 │   ├── scheduler.py        Windows Task Scheduler and macOS launchd registration
 │   ├── activity.py         short log of recent runs shown on Home
 │   ├── fs_utils.py         app-data path, symlink/junction test, byte formatting
@@ -550,6 +577,7 @@ utility-tool/
     ├── test_migrate.py
     ├── test_precheck.py
     ├── test_preflight.py
+    ├── test_protection_column.py   the Backup page's Protection column: chip, style, reason on hover, re-judged at the tab's clock
     ├── test_read_only_versions.py
     ├── test_release_hold.py
     ├── test_restore_candidates.py
@@ -562,6 +590,7 @@ utility-tool/
     ├── test_sanity_guard.py
     ├── test_skipped_status.py
     ├── test_source_vanishes.py
+    ├── test_status.py          every protection state, precedence row and boundary from fixed jobs and a fixed `now`; `last_cause` stored and cleared
     ├── test_stored_outcome_word.py
     ├── test_sweep.py
     ├── test_target_failures.py
@@ -593,7 +622,7 @@ utility-tool/
 pytest tests/
 ```
 
-Covers mainly the Qt-free layer (`utils/backup_utils.py` and the modules it re-exports, `utils/precheck.py`, `utils/restore_test.py`, `utils/runlog.py`, `utils/locks.py`, `utils/activity.py`,
+Covers mainly the Qt-free layer (`utils/backup_utils.py` and the modules it re-exports, `utils/precheck.py`, `utils/restore_test.py`, `utils/runlog.py`, `utils/status.py`, `utils/locks.py`, `utils/activity.py`,
 `utils/fs_utils.py`, `utils/migrate.py` and the design tokens in `styles/tokens.py`), using real `tmp_path` files;
 the scheduler, free space and volume identity are injected rather than touched. Every test
 passes; a full run takes several minutes (about six on a Windows desktop), since several tests wait a second for a distinct version stamp and some start real processes. Many tests drive the real Backup screen offscreen (its pre-check, release, interrupted-run, restore and close-mid-run paths), but how the screens look and lay out stays manually

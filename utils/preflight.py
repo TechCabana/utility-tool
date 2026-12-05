@@ -100,6 +100,12 @@ def target_volume(target: str) -> str:
         return ""
 
 
+# The start of preflight's "drive not connected" refusal: not even the target's
+# root exists (an unplugged drive letter). `_run_job` gives that refusal the
+# cause "target_unavailable" and `utils/status.py` reads old stored messages by
+# it, so the words live here once.
+TARGET_MISSING_PREFIX = "The target drive is not available"
+
 # The start of preflight's insufficient-space message. `_run_job` matches on it
 # to tell "the target is full" (which a sweep of abandoned leftovers may cure)
 # from every other refusal (which it cannot).
@@ -155,7 +161,7 @@ def preflight(job: Dict,
 
     anchor = nearest_existing_ancestor(target)
     if anchor is None:
-        return f"The target drive is not available, so nothing was backed up: {target}"
+        return f"{TARGET_MISSING_PREFIX}, so nothing was backed up: {target}"
 
     # Drive identity before free space: a low-space refusal lets `_run_job`
     # sweep old leftovers, and it must never sweep (or report the space of) a

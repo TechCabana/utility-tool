@@ -286,6 +286,30 @@ def job_result(job: Dict) -> str:
     return _read_result(job.get("last_result"))
 
 
+# The machine-readable reason a run failed (`run_job`'s `cause`: `no_space`,
+# `target_unavailable`, `source_unavailable`, ...), kept on the job as
+# `last_cause` so the status model (`utils/status.py`) can tell a drive that
+# was merely not connected from a real fault WITHOUT parsing the message text.
+# Written by `record_run` for a failed run only and cleared by any other run;
+# like `last_skipped` it is not in `SETTINGS_KEYS`, so a settings save cannot
+# roll it back.
+_CAUSE_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
+def clean_cause(value) -> Optional[str]:
+    """`value` if it is a plausible cause code (lower-case words and
+    underscores, at most 40 characters), else None. Junk never reaches a reader."""
+    if isinstance(value, str) and _CAUSE_RE.fullmatch(value):
+        return value
+    return None
+
+
+def job_cause(job: Dict) -> Optional[str]:
+    """`job`'s stored `last_cause`, or None when absent, empty or junk (a job
+    saved before this field existed has none)."""
+    return clean_cause(job.get("last_cause"))
+
+
 # The UTC time a backup finished, as recorded in its manifest trailer
 # (`finished_utc`) and on the job (`last_finished_utc`): fixed-width ISO-8601
 # with a literal "Z", e.g. 2026-10-25T01:45:12Z. Fixed width is what lets two
@@ -901,6 +925,11 @@ def record_run(job_id: str, result: Dict) -> Optional[Dict]:
             job["last_result"] = CANCELLED_WORD
         else:
             job["last_result"] = f"failed: {result.get('message', '')}"
+        # Why it failed, in the engine's own code (see `clean_cause`). Only a
+        # failed run stores one; an ok or cancelled run clears the last one, so
+        # a later success can never leave "the drive was not connected" behind.
+        failed = not result.get("ok") and not run_cancelled(result)
+        job["last_cause"] = (clean_cause(result.get("cause")) or "") if failed else ""
         # The run is over, whatever the outcome: the start marker goes in the
         # SAME atomic write as the result, never before it. Cleared first and
         # recorded after, a crash between the two would leave the previous

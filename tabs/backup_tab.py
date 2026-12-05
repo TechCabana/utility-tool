@@ -8,13 +8,14 @@ a sidebar page of its own.
 """
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
 from PySide6 import QtWidgets, QtCore, QtGui
 from PySide6.QtCore import Qt
 
-from utils import backup_utils, precheck
+from utils import backup_utils, precheck, status as protection_status
 from utils.fs_utils import human_size, long_path, short_when
 from widgets.common import (ConfirmDialog, ElidedLabel, EmptyState, PageHeader,
                             add_field, divider, icon_button, section,
@@ -470,9 +471,22 @@ class PrecheckDialog(QtWidgets.QDialog):
 # was cut off, and the prose above the table was clipped mid-sentence. The two
 # paths now sit on a second line inside the Job cell, where they have the full
 # row width to elide into, and the row's three actions are icon buttons.
+#
+# Five columns (card yKqZkEXM): "Protection" is the one status chip from
+# `utils/status.py` (Protected, Overdue, Failed, Not verified, Never run, Waiting
+# for drive), with its reason on hover; "Status" beside it is still what the LAST
+# RUN did and its notes ("OK, 1 skipped", "Cancelled"). The two answer different
+# questions: "is my data protected?" and "what happened last time?".
 JOB_COLUMNS = (
-    ("Job", 5, 180), ("Schedule", 3, 92), ("Status", 2, 62), ("Last run", 3, 96),
+    ("Job", 5, 160), ("Schedule", 3, 88), ("Protection", 3, 84), ("Status", 2, 62),
+    ("Last run", 3, 88),
 )
+
+# Protection severity (`status.Status.severity`) -> the existing label styles. No
+# new colour: green, amber and red are StatusOk / StatusWarn / StatusError, and
+# neutral is Hint, the style "Never run" already uses.
+PROTECTION_STYLES = {"ok": "StatusOk", "warn": "StatusWarn", "error": "StatusError",
+                     "info": "Hint"}
 JOB_ACTION_WIDTH = 108
 
 RESTORE_COLUMNS = (
@@ -533,10 +547,18 @@ class JobRow(QtWidgets.QWidget):
     remove_requested = QtCore.Signal(dict)
     release_hold_requested = QtCore.Signal(dict)
 
-    def __init__(self, job: dict):
+    def __init__(self, job: dict, protection=None):
+        """`protection` is the job's `status.Status`, worked out by the caller
+        (the tab passes the version data it read off the UI thread, and its own
+        clock); without one it is derived here from the job's own record alone,
+        with no disk read and the real clock."""
         super().__init__()
         self.setObjectName("CardBody")
         self.job = job
+        if protection is None:
+            protection = protection_status.job_status(
+                job, datetime.now(timezone.utc), versions=[])
+        self.protection = protection
 
         # The columns are one line; a job whose pruning is held gets a second
         # line under them with the way out (card QnFM2GMZ), so a row without a
@@ -559,18 +581,22 @@ class JobRow(QtWidgets.QWidget):
         h.setSpacing(4)
 
         status, style = self._status(job)
+        chip = self._protection_chip(job, protection)
         cells = [
             (self._identity(job), None),
             (self._hint(backup_utils.schedule_label(job)), None),
+            (chip, None),
             (self._hint(status), style),
             (self._data(self._last_run(job)), None),
         ]
-        status_cell = cells[2][0]
+        status_cell = cells[3][0]
         for (widget, style_name), (_, stretch, minimum) in zip(cells, JOB_COLUMNS):
             if style_name:
                 widget.setObjectName(style_name)
             widget.setMinimumWidth(minimum)
             h.addWidget(widget, stretch)
+            if widget is chip:
+                continue    # its tooltip is the protection reason, set in `_protection_chip`
             # Cancelled is neutral (`Hint`), so it is picked out by its cell and
             # its text, not by its style as the warning and error states are.
             detail = (self._warning_detail(job)
@@ -683,6 +709,20 @@ class JobRow(QtWidgets.QWidget):
     def _hint(self, value: str) -> QtWidgets.QLabel:
         label = self._text(value)
         label.setObjectName("Hint")
+        return label
+
+    def _protection_chip(self, job: dict, protection) -> QtWidgets.QLabel:
+        """The Protection cell: the one status word, coloured by its severity,
+        with the plain-language reason as its tooltip and accessible description
+        (so a screen reader says the same thing the pointer shows). Tagged with
+        the `chip` property so it can be told from the last-run Status cell, which
+        reuses the same Status* styles."""
+        label = self._text(protection.label)
+        label.setObjectName(PROTECTION_STYLES.get(protection.severity, "Hint"))
+        label.setProperty("chip", "protection")
+        label.setToolTip(protection.reason)
+        label.setAccessibleName(f"{job.get('name', 'Job')}: {protection.label}")
+        label.setAccessibleDescription(protection.reason)
         return label
 
     def _path(self, value: str) -> QtWidgets.QLabel:
@@ -971,6 +1011,11 @@ class BackupTab(QtWidgets.QWidget):
         self.backup_worker: Optional[BackupWorker] = None
         self.jobs: List[dict] = []
         self._changes: dict = {}
+        # job id -> `versions.ordered_summaries(job)`, read by the changes worker
+        # (never on the UI thread: a target on a dead network share can block). A
+        # job not in here yet is judged from its own record (`status.job_status`
+        # with an empty version list), and re-judged when the worker reports.
+        self._versions: dict = {}
         # True while the jobs file is damaged: the tables are replaced by a
         # notice, and nothing may be written until it is restored.
         self._jobs_damaged = False
@@ -1003,6 +1048,11 @@ class BackupTab(QtWidgets.QWidget):
         app = QtWidgets.QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
+
+    def now(self) -> datetime:
+        """The moment the Protection column is judged at (aware UTC). A seam: a
+        test replaces it to pin "ten days later" without touching the clock."""
+        return datetime.now(timezone.utc)
 
     def showEvent(self, event):
         """Load the jobs and measure their drift the first time Backup opens.
@@ -1264,7 +1314,10 @@ class BackupTab(QtWidgets.QWidget):
             # A hairline between rows but not after the last one.
             if index:
                 self.jobs_layout.addWidget(divider())
-            row = JobRow(job)
+            # Judged again on every rebuild (a run, an edit, the page opening):
+            # protection only changes over hours or on a run, so no timer.
+            row = JobRow(job, protection_status.job_status(
+                job, self.now(), versions=self._versions.get(job.get("id"), [])))
             row.run_requested.connect(self.run_backup_job)
             row.edit_requested.connect(self.edit_backup_job)
             row.remove_requested.connect(self.remove_backup_job)
@@ -1747,12 +1800,19 @@ class BackupTab(QtWidgets.QWidget):
 
         def work(progress, abort, _phase):
             measured = {}
+            read = {}
             for index, job in enumerate(jobs, 1):
                 if abort():
                     break
                 progress(index, len(jobs))
                 measured[job["id"]] = backup_utils.changes_since(job, None, abort)
-            return {"ok": True, "message": "", "changes": measured}
+                # The Protection column's version data, read here with the rest of
+                # the disk work (one tail read per version).
+                try:
+                    read[job["id"]] = backup_utils.ordered_summaries(job)
+                except (KeyError, TypeError, OSError):
+                    read[job["id"]] = []
+            return {"ok": True, "message": "", "changes": measured, "versions": read}
 
         self._start_backup("Checking what has changed since each backup...",
                            work, self._finish_changes)
@@ -1860,6 +1920,7 @@ class BackupTab(QtWidgets.QWidget):
 
     def _finish_changes(self, result: dict):
         self._changes.update(result.get("changes", {}))
+        self._versions.update(result.get("versions", {}))
         notice, self._backup_notice = self._backup_notice, ""
         warn, self._backup_notice_warn = self._backup_notice_warn, False
         if notice:
