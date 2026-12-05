@@ -317,6 +317,67 @@ def test_the_batch_limit_does_not_leak_into_a_later_scheduled_run(cli, toasts, m
     assert [title for title, _ in toasts] == ["Safekeep: Later needs attention"]
 
 
+# --- (4b) review gate, batch 8: a run that ends with nothing stored is not silent ------------
+
+def damage_jobs_file():
+    """Truncate the jobs file mid-JSON, as a crash or a full disk would."""
+    with open(jobs_store.JOBS_FILE, "w", encoding="utf-8") as handle:
+        handle.write('[{"id": "ab')
+
+
+def test_a_scheduled_run_that_finds_the_jobs_file_damaged_notifies_with_constant_text(cli, toasts, capsys):
+    job = make_job("Family photos")
+    damage_jobs_file()
+    assert cli.run_backup_job_cli(job["id"]) == 3
+    assert toasts == [(notify.JOBS_DAMAGED_TITLE, notify.JOBS_DAMAGED_TEXT)]
+    assert "[ERROR]" in capsys.readouterr().err                 # the run's own line is unchanged
+
+
+def test_a_catch_up_that_finds_the_jobs_file_damaged_notifies_once(cli, toasts, monkeypatch):
+    old_jobs(2)
+    damage_jobs_file()
+    stub_run(monkeypatch, OK)
+    assert cli.catch_up_cli() == 3
+    assert toasts == [(notify.JOBS_DAMAGED_TITLE, notify.JOBS_DAMAGED_TEXT)]
+
+
+def test_a_result_that_cannot_be_recorded_because_the_file_broke_notifies_damaged(cli, toasts, monkeypatch):
+    job = make_job("Docs")
+    stub_run(monkeypatch, FAILED)
+
+    def broken(*_args, **_kwargs):
+        raise jobs_store.JobsFileCorrupt("damaged meanwhile")
+    monkeypatch.setattr(backup_utils, "record_run", broken)
+    assert cli.run_backup_job_cli(job["id"]) == 3
+    assert toasts == [(notify.JOBS_DAMAGED_TITLE, notify.JOBS_DAMAGED_TEXT)]
+
+
+@pytest.mark.parametrize("result, expected", [
+    (FAILED, ["Safekeep: Docs needs attention"]),
+    (OK, []),
+    ({"ok": False, "cancelled": True, "message": "Cancelled."}, []),
+])
+def test_a_failed_run_whose_result_cannot_be_recorded_still_notifies(cli, toasts, monkeypatch, result, expected):
+    """The jobs-file lock timed out: the stored job still reads its PREVIOUS (good)
+    outcome, so judging the stored status would stay quiet about a real failure."""
+    job = make_job("Docs")
+    stub_run(monkeypatch, result)
+
+    def locked(*_args, **_kwargs):
+        raise OSError("the jobs file lock timed out")
+    monkeypatch.setattr(backup_utils, "record_run", locked)
+    assert cli.run_backup_job_cli(job["id"]) == (0 if result.get("ok") else 1)
+    assert [title for title, _ in toasts] == expected
+    if expected:
+        assert toasts[0][1].startswith("Backup failed: The disk is full.")
+
+
+def test_a_manual_trigger_never_notifies_for_a_damaged_file_or_an_unrecorded_run(toasts):
+    assert notify.notify_jobs_damaged("manual") is False
+    assert notify.notify_unrecorded({"name": "x"}, FAILED, "manual") is False
+    assert toasts == []
+
+
 # --- (5) the notifier can never change a run ------------------------------------------------
 
 def run_and_capture(cli, job_id, capsys):

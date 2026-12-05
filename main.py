@@ -445,6 +445,7 @@ def run_backup_job_cli(job_id):
         hint = f" Open {APP_NAME} to restore it." if exc.has_backup else ""
         print(f"[ERROR] {exc}{hint}", file=sys.stderr)
         _log_failure("jobs_file_damaged", f"{exc}{hint}")
+        _notify_safely(lambda notify: notify.notify_jobs_damaged("scheduled"))
         return 3
     if job is None:
         print(f"[ERROR] No backup job with id '{job_id}'")
@@ -509,6 +510,7 @@ def _run_headless_job(job, trigger):
         print(f"[ERROR] The backup ran ({result.get('message', '')}) but its "
               f"result could not be recorded: {exc}", file=sys.stderr)
         _log_failure("jobs_file_damaged", f"Result could not be recorded: {exc}", job, trigger)
+        _notify_safely(lambda notify: notify.notify_jobs_damaged(trigger))
         return 3, str(exc)
     except OSError as exc:
         # The jobs-file lock timed out or the file could not be written. The
@@ -517,6 +519,7 @@ def _run_headless_job(job, trigger):
         print(("[OK] " if result.get("ok") else "[ERROR] ") + result.get("message", "")
               + f" This result could not be recorded: {exc}", file=sys.stderr)
         _log_failure("jobs_file_unavailable", f"Result could not be recorded: {exc}", job, trigger)
+        _notify_safely(lambda notify: notify.notify_unrecorded(job, result, trigger))
         return (0 if result.get("ok") else 1), result.get("message", "")
     print(("[OK] " if result.get("ok") else "[ERROR] ") + result.get("message", ""))
     if result.get("ok") and result.get("not_copied"):
@@ -571,6 +574,18 @@ def _notify_outcome(stored, result, trigger):
         pass
 
 
+def _notify_safely(call):
+    """`call(utils.notify)` for a headless run that ended WITHOUT a stored result
+    (a damaged jobs file, a result that could not be recorded), where
+    `_notify_outcome` has nothing to judge. Called after the run's own output and
+    swallows everything, exactly like `_notify_outcome`."""
+    try:
+        from utils import notify
+        call(notify)
+    except Exception:  # the notifier's own failures are logged by it; nothing may escape
+        pass
+
+
 def catch_up_cli():
     """Run every overdue scheduled backup with no GUI (`main.py --catch-up`),
     print one line per job and return a process exit code. What the one per-user
@@ -604,6 +619,7 @@ def catch_up_cli():
             hint = f" Open {APP_NAME} to restore it." if exc.has_backup else ""
             print(f"[ERROR] {exc}{hint}", file=sys.stderr)
             _log_failure("jobs_file_damaged", f"{exc}{hint}", trigger="catchup")
+            _notify_safely(lambda notify: notify.notify_jobs_damaged("catchup"))
             return 3
         # At most a few toasts for the whole walk; the rest fold into one.
         with notify.batch():

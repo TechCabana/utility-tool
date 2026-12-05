@@ -19,10 +19,15 @@ what is read -- `utils/status.py` is the one source of the words):
     | cancelled (the person stopped it)                 | none                      |
     | the backup drive is not connected                 | none: an unplugged        |
     |  (`waiting_for_drive`)                            | removable drive is normal; |
-    |                                                   | after a day it is Overdue, |
-    |                                                   | which the banner shows    |
+    |                                                   | once past interval + grace |
+    |                                                   | the banner shows it as     |
+    |                                                   | overdue (utils/attention)  |
     | refused as busy                                   | none (nothing ran)        |
     | any manual (GUI) run                              | none: the person is looking|
+    | the jobs file is damaged, so nothing ran          | "backups cannot run"      |
+    |  (`notify_jobs_damaged`; exit 3)                  | (constant text)           |
+    | failed, but the result could not be recorded      | "<name> needs attention"  |
+    |  (`notify_unrecorded`: judged from the result)    |                           |
 
 Only the triggers `scheduled` and `catchup` notify. An interruption the run
 itself replaced (the previous run died, this one finished fine) is not announced:
@@ -293,6 +298,47 @@ def _skipped_sentence(job: Dict, count: int) -> str:
         return head + "."
     more = count - len(names)
     return f"{head}: {', '.join(names)}" + (f" and {more} more." if more > 0 else ".")
+
+
+JOBS_DAMAGED_TITLE = "Safekeep: backups cannot run"
+JOBS_DAMAGED_TEXT = "The list of backups is damaged, so nothing was backed up. Open Safekeep to restore it."
+
+
+def notify_jobs_damaged(trigger: str) -> bool:
+    """A scheduled or catch-up run found the jobs file damaged and ran nothing.
+
+    Every backup stops until the person opens the app, and the window's banner
+    cannot say so (it reads the same damaged file), so this is the loudest case
+    of all: one toast per such run, with constant text (no name, no path). Review
+    gate, batch 8: `--run-backup-job` and `--catch-up` used to exit 3 in silence.
+    Never raises."""
+    try:
+        if trigger not in NOTIFY_TRIGGERS:
+            return False
+        return deliver(JOBS_DAMAGED_TITLE, JOBS_DAMAGED_TEXT)
+    except Exception as exc:
+        _log(f"could not raise the damaged-jobs notification: {type(exc).__name__}")
+        return False
+
+
+def notify_unrecorded(job: Dict, result: Dict, trigger: str) -> bool:
+    """A run FAILED but its result could not be written to the jobs file (the
+    jobs-file lock timed out, or the file broke meanwhile), so the stored status
+    still reads the previous outcome and `notify_run` would stay quiet. Judged
+    from the run's own result instead: the job's name and the run's message (paths
+    reduced to their last name). An ok, cancelled or busy run raises nothing.
+    Review gate, batch 8. Never raises."""
+    try:
+        if trigger not in NOTIFY_TRIGGERS or not isinstance(result, dict):
+            return False
+        if result.get("ok") or result.get("busy") or run_cancelled(result):
+            return False
+        reason = clean_text(scrub_paths(str(result.get("message") or "")), MESSAGE_MAX)
+        return deliver(f"Safekeep: {_job_name(job)} needs attention",
+                       reason or "The last backup failed.")
+    except Exception as exc:
+        _log(f"could not judge an unrecorded run: {type(exc).__name__}")
+        return False
 
 
 def notify_run(job: Dict, result: Dict, now: datetime, trigger: str) -> bool:
