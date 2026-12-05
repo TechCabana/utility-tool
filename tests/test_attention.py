@@ -60,6 +60,23 @@ def test_which_states_show_the_banner(label, record, expected):
     assert [item.label for item in items] == ([expected] if expected else []), label
 
 
+def test_a_drive_missing_past_interval_and_grace_shows_as_overdue_not_silently():
+    """Review gate, batch 8: the status keeps `waiting_for_drive` however long the
+    drive is away, so the banner must read `overdue_by` or a drive unplugged for ten
+    days shows nothing but an amber chip. Inside the grace it stays quiet."""
+    unplugged = dict(last_result="failed: The target drive is not available.",
+                     last_cause="target_unavailable")
+    late = job("late", name="USB", age=10 * D, **unplugged)
+    in_grace = job("fresh", age=26 * H, **unplugged)
+    assert status.job_status(late, NOW, versions=[]).state == status.WAITING_FOR_DRIVE
+    items = attention.attention_items([in_grace, late], NOW)
+    assert [(item.job_id, item.label) for item in items] == [
+        ("late", "Overdue by 9 days, drive not connected")]
+    banner = attention.banner_for(items)
+    assert banner.severity == "warn"
+    assert banner.text.startswith("USB needs attention: Waiting for the backup drive")
+
+
 def test_a_cancelled_job_that_is_otherwise_overdue_still_shows_as_overdue():
     items = attention.attention_items([job(age=4 * D, last_result="cancelled")], NOW)
     assert [item.label for item in items] == ["Overdue by 3 days"]

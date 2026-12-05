@@ -10,10 +10,18 @@ when its status is `failed` (which includes an interrupted run) or `overdue`:
     |-----------------------------------------------------|--------|
     | failed (any cause but a missing drive), interrupted | yes    |
     | overdue                                             | yes    |
-    | waiting_for_drive                                   | no: an unplugged removable drive is |
-    |                                                     | normal; a day later it is overdue   |
+    | waiting_for_drive, inside interval + grace          | no: an unplugged removable drive is |
+    |                                                     | normal for a while                  |
+    | waiting_for_drive, past interval + grace            | yes, as "Overdue by ..., drive not  |
+    |                                                     | connected" (amber)                  |
     | not_verified, never_run, protected, running         | no: not a failure, nothing late     |
     | cancelled (the person stopped it)                   | no: it is not an input to status    |
+
+A missing drive is quiet only while it is not yet late. `status.job_status` keeps
+the state `waiting_for_drive` however long the drive stays away (precedence row c
+comes before the overdue row g), but sets `overdue_by` once the last good backup is
+past interval + grace; that is what puts it here. Without it a drive left unplugged
+for a month would show nothing anywhere but an amber chip (review gate, batch 8).
 
 `not_verified` is left out on purpose: the card lists Failed, Interrupted and
 Overdue, a job nobody has verified still has a backup, and a banner nobody can
@@ -32,7 +40,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Dict, List, Optional
 
-from utils.status import FAILED, OVERDUE, Status, human_duration, job_status
+from utils.status import (FAILED, OVERDUE, WAITING_FOR_DRIVE, Status, human_duration,
+                          job_status)
 
 ATTENTION_STATES = (FAILED, OVERDUE)
 NAMES_SHOWN = 3        # job names a multi-job banner spells out
@@ -65,9 +74,17 @@ def _name(job: Dict) -> str:
 
 def _label(state: Status) -> str:
     """The short word for a backup in a list: Failed, Interrupted, or how late."""
-    if state.state == OVERDUE:
-        return f"Overdue by {human_duration(state.overdue_by) if state.overdue_by else 'a while'}"
+    if state.state in (OVERDUE, WAITING_FOR_DRIVE):
+        late = f"Overdue by {human_duration(state.overdue_by) if state.overdue_by else 'a while'}"
+        return late if state.state == OVERDUE else f"{late}, drive not connected"
     return "Interrupted" if state.cause == "interrupted" else state.label
+
+
+def needs_banner(state: Status) -> bool:
+    """Whether `state` puts the banner up: failed, interrupted or overdue -- and a
+    missing drive once its backup is overdue (see the module docstring)."""
+    return (state.state in ATTENTION_STATES
+            or (state.state == WAITING_FOR_DRIVE and state.overdue_by is not None))
 
 
 def attention_items(jobs, now: datetime,
@@ -85,7 +102,7 @@ def attention_items(jobs, now: datetime,
             state = job_status(job, now, versions=listed)
         except Exception:
             continue
-        if state.state in ATTENTION_STATES:
+        if needs_banner(state):
             found.append(Item(job["id"], _name(job), state, _label(state)))
     return sorted(found, key=lambda item: item.status.state != FAILED)
 

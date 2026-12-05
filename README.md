@@ -179,8 +179,8 @@ print one line and exit 1 where no one looks. Two things now make it visible:
   process, so **the app does not need to be open**. Nothing is raised for a good backup, for the quiet
   notes (files that changed while copying, shortcuts not followed, a held clean-up), for a backup you
   cancelled, for one refused because it was already running, or for a drive that is simply not
-  connected (that is normal for a removable drive; after a day the job reads Overdue, which the banner
-  below shows). A backup you start with Back up now in the window raises none either: you are looking at it.
+  connected (that is normal for a removable drive; once its last good backup is past the Overdue
+  threshold the banner below shows it, as "Overdue by ..., drive not connected"). A backup you start with Back up now in the window raises none either: you are looking at it.
   A catch-up raises at most three, and folds the rest into one "N more backups need attention".
   It costs no dependency: a short Windows PowerShell script shows the toast, and the backup's name and
   reason are handed to it in environment variables, never written into the command or the script, so a
@@ -196,8 +196,9 @@ print one line and exit 1 where no one looks. Two things now make it visible:
   the window shows one line on every page, "Family photos needs attention: The last backup failed: ..." or,
   for several, "3 backups need attention: A (Failed), B (Overdue by 4 days), and C (Failed)" (three names
   at most, then "and N more"; hover for every reason). It has **no close button**: it stays until the
-  condition clears and goes by itself. Waiting for drive, Never run, Not verified, a cancelled run and
-  a running backup do not raise it. **Back up now** switches to the Backup page and runs the affected
+  condition clears and goes by itself. Never run, Not verified, a cancelled run, a running backup and
+  a drive that is not connected while its backup is still inside the Overdue threshold do not raise
+  it; a drive missing for longer does, as "Overdue by ..., drive not connected". **Back up now** switches to the Backup page and runs the affected
   backups one after another through the page's own Run (the same lock and progress; never two at once;
   it waits for an operation already under way, and is greyed with "A backup is already running"
   meanwhile). It is judged when the window opens, after every run, save and removal, and every five
