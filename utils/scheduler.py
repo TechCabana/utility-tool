@@ -24,8 +24,12 @@ that can honestly be promised until someone runs it.
 import csv
 import io
 import os
+import re
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 
@@ -65,8 +69,28 @@ def job_command(job_id: str) -> str:
     Re-creating the job after packaging fixes it; a packaged build is the real
     answer and is out of this card's scope.
     """
-    return " ".join(f'"{part}"' if " " in part else part
-                    for part in job_argv(job_id))
+    return " ".join(_quote(part) for part in job_argv(job_id))
+
+
+def _quote(part: str) -> str:
+    """Quote one command-line part, only when it contains a space.
+
+    The single definition of the quoting rule: `job_command` joins quoted
+    parts into one string and `job_command_parts` (the task XML's Command and
+    Arguments) quotes the same way, so the two cannot drift apart.
+    """
+    return f'"{part}"' if " " in part else part
+
+
+def job_command_parts(job_id: str) -> Tuple[str, str]:
+    """`job_command` split into `(command, arguments)` for a task's `<Exec>`.
+
+    Task Scheduler wants the program and its arguments in separate elements;
+    `schtasks /tr` used to split the one string itself. `f"{command}
+    {arguments}"` is exactly `job_command(job_id)`.
+    """
+    argv = job_argv(job_id)
+    return _quote(argv[0]), " ".join(_quote(part) for part in argv[1:])
 
 
 def job_argv(job_id: str) -> List[str]:
@@ -82,29 +106,115 @@ def job_argv(job_id: str) -> List[str]:
     return [sys.executable, entry, "--run-backup-job", job_id]
 
 
-def schtasks_args(job: Dict) -> Optional[List[str]]:
-    """The full `schtasks /create` argv for `job`, or None for a manual job.
+# The task XML schema's namespace and the lowest schema version that has every
+# element used below (StartWhenAvailable, ExecutionTimeLimit and RunLevel are
+# all 1.2, i.e. Vista and later).
+TASK_XML_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+TASK_XML_VERSION = "1.2"
 
-    Separated from the call that runs it so the argument construction -- the
-    part with the interesting edge cases -- is testable without registering a
-    real task on the machine running the tests.
+# `schtasks /create /sc WEEKLY` needed an explicit day and the app picked
+# Monday rather than grow a field on the job form nobody asked for. The task
+# keeps that day exactly (launchd's LAUNCHD_MONDAY is the same choice).
+WINDOWS_WEEKLY_DAY = "Monday"
+
+DEFAULT_TIME = "20:00"
+_TIME_OF_DAY = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
+# A job name is free text and ends up in the task's description. XML 1.0 cannot
+# carry most control characters or a lone surrogate (a Windows file name can
+# hold one, and `encode("utf-16")` refuses it), so those are replaced, not
+# escaped: escaping them is not legal XML either. Tab, newline and return
+# become a space.
+_NOT_XML = re.compile("[^\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+MAX_DESCRIPTION_NAME = 120
+
+
+def _xml_text(text: str) -> str:
+    """`text` made safe to put in an XML text node (ElementTree does the
+    `& < >` escaping; this removes what no escape can express)."""
+    return _NOT_XML.sub(lambda m: " " if m.group() in "\t\n\r" else "?", text)
+
+
+def task_xml(job: Dict, now: Optional[datetime] = None) -> Optional[str]:
+    """The Task Scheduler definition for `job` as XML text, or None for a
+    manual job. Raises ValueError if the job's time is not HH:MM.
+
+    **Why XML and not `schtasks /create /sc DAILY /st HH:MM`:** that command
+    line cannot set the task's Settings, so the task got Windows' defaults,
+    verified on 2026-11-13 by reading one back: it did not start on battery,
+    was killed when the charger came out, and a start missed because the PC was
+    off or asleep was skipped for good. Only a task XML (or the COM API) can
+    change those, and the owner's use ("I start my machine and can be assured it
+    works") needs all three reversed. Built here, without touching the
+    scheduler, so the definition is testable on every OS.
+
+    `now` fixes the date the schedule starts from (today, as `/create` used);
+    only the time of day matters to when the task runs.
     """
     schedule = job.get("schedule", "manual")
     if schedule not in ("daily", "weekly"):
         return None
-    args = [
-        "schtasks", "/create",
-        "/tn", task_name(job["id"]),
-        "/tr", job_command(job["id"]),
-        "/sc", "WEEKLY" if schedule == "weekly" else "DAILY",
-        "/st", job.get("at") or "20:00",
-        "/f",  # replace an existing task of the same name rather than failing
-    ]
+    at = job.get("at") or DEFAULT_TIME
+    found = _TIME_OF_DAY.match(at)
+    if not found:
+        raise ValueError(f'"{at}" is not a time of day; use HH:MM, for example {DEFAULT_TIME}.')
+    start = f"{(now or datetime.now()).date().isoformat()}T{int(found.group(1)):02d}:{found.group(2)}:00"
+
+    task = ET.Element("Task", {"version": TASK_XML_VERSION, "xmlns": TASK_XML_NS})
+
+    def add(parent, tag, text=None):
+        """Append `<tag>text</tag>` under `parent`."""
+        child = ET.SubElement(parent, tag)
+        if text is not None:
+            child.text = text
+        return child
+
+    name = _xml_text(job.get("name") or job["id"])
+    if len(name) > MAX_DESCRIPTION_NAME:
+        name = name[:MAX_DESCRIPTION_NAME - 3] + "..."
+    add(add(task, "RegistrationInfo"), "Description", f"Safekeep backup: {name}")
+
+    trigger = add(add(task, "Triggers"), "CalendarTrigger")
+    add(trigger, "StartBoundary", start)   # local time: no zone suffix
+    add(trigger, "Enabled", "true")
     if schedule == "weekly":
-        # schtasks needs an explicit day for a weekly task; Monday is the
-        # default rather than a fourth field on the job form nobody asked for.
-        args += ["/d", "MON"]
-    return args
+        week = add(trigger, "ScheduleByWeek")
+        add(week, "WeeksInterval", "1")
+        add(add(week, "DaysOfWeek"), WINDOWS_WEEKLY_DAY)
+    else:
+        add(add(trigger, "ScheduleByDay"), "DaysInterval", "1")
+
+    # Least privilege, no stored password: run as the user who registers the
+    # task, only while that user is signed in (same as the old default, and
+    # the right trade for a backup of that user's own files).
+    principal = ET.SubElement(add(task, "Principals"), "Principal", {"id": "Author"})
+    add(principal, "LogonType", "InteractiveToken")
+    add(principal, "RunLevel", "LeastPrivilege")
+
+    settings = add(task, "Settings")
+    add(settings, "MultipleInstancesPolicy", "IgnoreNew")   # the per-job run lock backs this up
+    add(settings, "DisallowStartIfOnBatteries", "false")    # run on battery
+    add(settings, "StopIfGoingOnBatteries", "false")        # and survive the charger coming out
+    add(settings, "AllowHardTerminate", "true")
+    add(settings, "StartWhenAvailable", "true")             # a missed start runs when the PC is back
+    add(settings, "RunOnlyIfNetworkAvailable", "false")     # nothing here uses a network
+    add(settings, "Enabled", "true")
+    add(settings, "Hidden", "false")
+    # Deliberately do not wake the PC: a backup that powers on a sleeping
+    # laptop in a bag is worse than one that waits (StartWhenAvailable above).
+    add(settings, "WakeToRun", "false")
+    # PT0S = no limit. The default is 72 hours, which would kill a very large
+    # first backup partway through the copy.
+    add(settings, "ExecutionTimeLimit", "PT0S")
+
+    command, arguments = job_command_parts(job["id"])
+    action = add(ET.SubElement(task, "Actions", {"Context": "Author"}), "Exec")
+    add(action, "Command", command)
+    add(action, "Arguments", arguments)
+
+    ET.indent(task, space="  ")
+    return ('<?xml version="1.0" encoding="UTF-16"?>\n'
+            + ET.tostring(task, encoding="unicode") + "\n")
 
 
 # ------------------------------
@@ -136,7 +246,7 @@ def launchd_plist(job: Dict) -> Optional[str]:
     """The plist XML for `job`, or None when the job has no schedule.
 
     Separated from the call that installs it for the same reason
-    `schtasks_args` is: the interesting edge cases are in what gets written,
+    `task_xml` is: the interesting edge cases are in what gets written,
     and that part can be tested on any machine. Installing it cannot.
     """
     schedule = job.get("schedule", "manual")
@@ -262,14 +372,43 @@ def register_task(job: Dict) -> Tuple[bool, str]:
     """
     if sys.platform == "darwin":
         return _launchd_register(job)
-    if os.name != "nt":
+    if sys.platform != "win32":
         return False, ("Scheduling is implemented for Windows and macOS only. "
                        "This job still runs when you press Run Now.")
-    args = schtasks_args(job)
-    if args is None:
+    try:
+        xml = task_xml(job)
+    except ValueError as exc:
+        return False, f"Could not schedule this job: {exc}"
+    if xml is None:
         unregister_task(job["id"])
         return True, "No schedule: this job runs only when you press Run Now."
-    return _run(args)
+    return _register_xml(job["id"], xml)
+
+
+def _register_xml(job_id: str, xml: str) -> Tuple[bool, str]:
+    """Create or replace the task `job_id` from the XML text `xml`.
+
+    schtasks reads the definition from a file, and is happiest with UTF-16 and
+    a byte-order mark (what Task Scheduler itself exports). The file lives
+    only for the call: whatever happens, including `_run` raising, it is
+    deleted. `/f` replaces a task of the same name, as before.
+    """
+    try:
+        handle, path = tempfile.mkstemp(prefix="safekeep-task-", suffix=".xml")
+    except OSError as exc:
+        return False, f"Could not write the task definition: {exc}"
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(xml.encode("utf-16"))
+        return _run(["schtasks", "/create", "/xml", path,
+                     "/tn", task_name(job_id), "/f"])
+    except OSError as exc:
+        return False, f"Could not write the task definition: {exc}"
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def unregister_task(job_id: str, legacy: bool = False) -> Tuple[bool, str]:
@@ -337,9 +476,27 @@ def scheduler_name() -> str:
     """
     if sys.platform == "darwin":
         return "launchd"
-    if os.name == "nt":
+    if sys.platform == "win32":
         return "Windows Task Scheduler"
     return "the system scheduler"
+
+
+# What a Windows task now does that its owner cannot see anywhere else; said
+# once, on the save line, because the app used to say only "Registered".
+WINDOWS_TASK_NOTE = ("It also runs if the computer was off at the time, "
+                     "and it keeps running on battery.")
+
+
+def registered_sentence() -> str:
+    """The sentence the Backup tab adds after a job's task registered.
+
+    The behaviour note is Windows-only: launchd runs a missed calendar start
+    on wake by itself, and the other platforms have no task at all.
+    """
+    sentence = f"Registered with {scheduler_name()}."
+    if sys.platform == "win32":
+        sentence += f" {WINDOWS_TASK_NOTE}"
+    return sentence
 
 
 def schedule_label(job: Dict) -> str:

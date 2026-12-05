@@ -79,9 +79,9 @@ from utils.runner import (  # noqa: F401
     settle_interrupted,
 )
 from utils.scheduler import (  # noqa: F401
-    job_argv, job_command, _launchctl, _launchd_domain, _launchd_exists, launchd_label,
+    job_argv, job_command, job_command_parts, _launchctl, _launchd_domain, _launchd_exists, launchd_label,
     LAUNCHD_MONDAY, launchd_plist, launchd_plist_path, LAUNCHD_PREFIX,
     _launchd_register, _launchd_unregister, LEGACY_LAUNCHD_PREFIX, LEGACY_TASK_PREFIX,
-    _NO_WINDOW, register_task, _run, schedule_label, scheduler_name, schtasks_args,
-    list_scheduled_tasks, sync_task, task_exists, task_name, TASK_PREFIX, unregister_task, _xml_escape,
+    _NO_WINDOW, register_task, registered_sentence, _run, schedule_label, scheduler_name,
+    list_scheduled_tasks, sync_task, task_exists, task_name, task_xml, TASK_PREFIX, unregister_task, _xml_escape,
 )

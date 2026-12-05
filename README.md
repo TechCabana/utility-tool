@@ -121,6 +121,26 @@ deletes the old `UtilityTool_Backup_<id>` task only once the new one has registe
 fails, the old task keeps running and the app says so. Settings (theme, last tab) carry over too.
 The logic is in `utils/migrate.py`.
 
+**How a scheduled job runs on Windows.** Each daily or weekly job is registered as the task
+`Safekeep_Backup_<id>`, as the signed-in user with least privilege and no stored password (so
+it runs only while you are signed in). Its settings are fixed, and are what make "I start my
+machine and the backup happens" hold:
+
+| Setting | Value | Effect |
+| --- | --- | --- |
+| Start when available | on | a start missed because the PC was off or asleep runs once the PC is back |
+| Start on battery / stop on battery | allowed / not stopped | a laptop on battery still backs up, and unplugging mid-run does not kill the copy |
+| Execution time limit | none | Windows' default 72-hour limit never cuts off a very large first backup |
+| Wake the PC to run | off | a sleeping PC is not woken; the missed start runs when it is next on |
+| Two runs at once | ignored | a second start while one runs does nothing (the per-job lock backs this up) |
+
+Weekly jobs run on Monday. **A task registered by an older build keeps Windows' old defaults
+(no catch-up, no battery) until that job is saved again in the app**, because saving
+re-registers it; nothing rewrites existing tasks on its own, except that the first start after
+upgrading from UtilityTool re-registers every scheduled job as described above. macOS is
+unchanged: launchd already runs a missed calendar start when the Mac wakes (unverified on a
+Mac, like the rest of the launchd path).
+
 ### Everyday use
 
 | Task | Command |
@@ -335,7 +355,10 @@ flowchart LR
    sidebar buttons.
 2. In `tabs/backup_tab.py`, the user adds a job (name, source, target, schedule, versions to
    keep). Saving it writes `backup_jobs.json` and registers a Windows scheduled task whose
-   action is `main.py --run-backup-job <id>`, a headless path that opens no window.
+   action is `main.py --run-backup-job <id>`, a headless path that opens no window. The task is
+   created from an XML definition (`schtasks /create /xml`, built by `task_xml` in
+   `utils/scheduler.py`), not from `/sc` and `/st` switches, because only a definition can set
+   the options below.
 3. Run Now, Restore and the changes-since measurement each start a `QThread` running
    `BackupWorker`, which calls the pure functions in `utils/backup_utils.py` and emits progress
    signals the tab renders as a progress bar.
@@ -542,6 +565,7 @@ utility-tool/
     ├── test_stored_outcome_word.py
     ├── test_sweep.py
     ├── test_target_failures.py
+    ├── test_task_xml.py        the Windows task definition (battery, missed-start, trigger, action, escaping, golden XML) and register_task, with schtasks stubbed
     ├── test_tokens.py
     ├── test_ui_smoke.py
     ├── ui_harness.py           not a test: the isolation fixture the UI smoke test (and later UI tests) boot the real app with

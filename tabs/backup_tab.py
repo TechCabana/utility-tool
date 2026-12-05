@@ -1491,7 +1491,7 @@ class BackupTab(QtWidgets.QWidget):
         if job.get("schedule") == "manual":
             message += " It runs only when you press Run Now."
         elif ok:
-            message += f" Registered with {backup_utils.scheduler_name()}."
+            message += f" {backup_utils.registered_sentence()}"
         else:
             message += f" It could not be scheduled: {detail}"
         self._say(message, ok=ok or job.get("schedule") == "manual")

@@ -201,6 +201,12 @@ def test_a_scheduled_job_reaches_only_the_stubbed_scheduler_under_its_own_name(
             created = [a for _k, a in ui.scheduler_calls if a[:2] == ["schtasks", "/create"]]
             assert len(created) == 1
             assert created[0][created[0].index("/tn") + 1] == scheduler.task_name(job_id)
+            # Card 9ey0qHdM: registered from a task XML (so the battery and missed-start
+            # settings apply), the temp file is gone, and the save line says what that means.
+            assert created[0][2] == "/xml" and "/sc" not in created[0] and "/st" not in created[0]
+            assert not os.path.exists(created[0][3])
+            assert ("Registered with Windows Task Scheduler. It also runs if the computer "
+                    "was off at the time, and it keeps running on battery.") in tab.backup_status.text()
         elif sys.platform == "darwin":
             booted = [a for _k, a in ui.scheduler_calls if a[0] == "bootstrap"]
             assert len(booted) == 1 and scheduler.launchd_label(job_id) in booted[0][2]
