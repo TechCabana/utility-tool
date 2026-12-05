@@ -48,7 +48,7 @@ local folders, with real progress feedback, and a stored version can be restored
 | --- | --- |
 | Backup jobs: one source folder copied into a new timestamped version folder under a target on every run | Cloud targets, accounts, sync, or any network access |
 | Keeping the last N versions per job and deleting older ones | Block-level or disk-image backups |
-| Scheduling a job daily or weekly through Windows Task Scheduler; a scheduled run opens no window | macOS scheduling is written but has never run on a Mac |
+| Scheduling a job daily or weekly through Windows Task Scheduler; a scheduled run opens no window; a PC that was off at the time catches up when you sign in | macOS scheduling is written but has never run on a Mac |
 | A Restore table showing each job's last backup and how much has changed since | Restoring over the live source folder; a restore always lands in a new folder |
 | Windows and macOS, run from source or packaged with PyInstaller | An installer/updater; PyInstaller output is a raw binary only |
 
@@ -140,6 +140,32 @@ re-registers it; nothing rewrites existing tasks on its own, except that the fir
 upgrading from UtilityTool re-registers every scheduled job as described above. macOS is
 unchanged: launchd already runs a missed calendar start when the Mac wakes (unverified on a
 Mac, like the rest of the launchd path).
+
+**Catching up at sign-in.** `StartWhenAvailable` covers a PC that was asleep; it does not cover
+one that was switched off, or a job whose calendar task never fired. So Safekeep also registers
+ONE per-user task, `Safekeep_CatchUp`, that runs `main.py --catch-up` two minutes after you
+sign in (the delay is the task's own, so a catch-up does not compete with the desktop starting).
+It has the same principal and settings as a job's task (your account, least privilege, no stored
+password, on battery, no time limit). It is created when the first scheduled job is saved and
+removed with the last one (deleting the job, or switching it to manual), and the app re-checks
+it every time it starts, which also gives jobs scheduled by an older build their catch-up.
+Nothing is created while every job is manual.
+
+What it runs: every scheduled job whose last good backup is older than its interval plus the
+same grace "Overdue" uses (so the Backup page and the catch-up always agree: a daily job after
+26 h 24 min, a weekly one after 7 d 16 h 48 min), one after another through exactly the run a
+scheduled task makes (same pre-flight, first-run pre-check, warnings and automatic test restore),
+with the run log's `trigger` set to `catchup`. A scheduled job that has never produced a backup
+is run too. Never run by it: manual jobs, a job that is running now, a job inside its interval,
+and a job whose latest attempt failed while it has no good backup at all (that is a fault for you
+to fix, not one to repeat at every sign-in). A job whose backup drive is not connected is skipped
+and not run, so the catch-up never writes a failure over the job's last result just because the
+drive was unplugged; a job that is already running is skipped too. One job failing does not stop
+the others, and only one catch-up runs at a time (a second one exits 4). It prints one line per
+job ("Caught up", "Skipped (drive not connected)", "Skipped (already running)", "Failed") and a
+summary. On macOS the same thing is a per-user launchd agent, `com.techcabana.safekeep.catchup`,
+with `RunAtLoad` (no delay is available); written but never run on a Mac, like the rest of the
+launchd path. Linux has no scheduler here, so there is no sign-in task.
 
 ### Everyday use
 
@@ -424,7 +450,8 @@ flowchart LR
    larger backup" on the job, or `main.py --release-hold <id>`); a failed run does not clear
    it, and a low-space failure says it is in force.
    Every run appends one line to `logs/<job id>.jsonl` in the
-   app-data folder (the newest 200 are kept); a test restore appends one line of its own
+   app-data folder (the newest 200 are kept; its `trigger` says how it started: `manual` for the
+   Run button, `scheduled` for a calendar task, `catchup` for the sign-in catch-up); a test restore appends one line of its own
    (outcome `restore_test_passed`, `restore_test_failed` or `restore_test_skipped`, with counts
    and up to five relative names, never a path). Only one run of a job happens at a time (a lock file in the app-data folder); a
    second one, such as the scheduled task firing during a manual run, is refused and the
@@ -438,6 +465,7 @@ flowchart LR
    | `main.py --precheck-job <id>` | 0 nothing to fix, 5 any problem found (even files that would only be skipped), 2 no such job, 3 jobs file damaged |
    | `main.py --release-hold <id>` | 0 released or nothing to release, 1 could not be saved, 2 no such job, 3 jobs file damaged, 4 job is running |
    | `main.py --test-restore <id>` | 0 passed, 5 a sampled file did not match, 6 cannot be tested, 2 no such job, 3 jobs file damaged, 4 job is running |
+   | `main.py --catch-up` | 0 nothing was due, or everything was caught up or skipped, 1 at least one catch-up backup failed, 3 jobs file damaged, 4 another catch-up is already running (2 is not used; extra arguments print the usage and exit 2) |
 
    A job's first unattended run, if it was never checked, is pre-checked once it holds the
    job's lock; the check only warns and never stops the run.
@@ -549,6 +577,7 @@ utility-tool/
 │   ├── restore_test.py     test restore: restore a random sample to a temp folder, re-read it, compare with the manifest
 │   ├── runner.py           run_job and changes-since
 │   ├── runlog.py           per-job run log, one JSON line per run, newest 200 kept
+│   ├── catchup.py          which overdue scheduled jobs the sign-in catch-up runs, and how it walks them
 │   ├── status.py           one protection status per job (Protected, Overdue, Failed, ...), the schedule's "due" rule, plain-language durations
 │   ├── scheduler.py        Windows Task Scheduler and macOS launchd registration
 │   ├── activity.py         short log of recent runs shown on Home
@@ -561,6 +590,8 @@ utility-tool/
     ├── test_backup_utils.py
     ├── test_activity.py
     ├── test_cancelled_outcome.py
+    ├── test_catchup.py         the sign-in catch-up: exactly the overdue scheduled jobs are selected, each runs through run_job and is recorded with trigger `catchup`, a busy job or missing drive is skipped, exit codes, the one-at-a-time lock, one real `main.py --catch-up` process
+    ├── test_catchup_task.py    the logon task definition (trigger, user, delay, principal, settings, action, golden XML), sync_catchup_task on Windows/macOS/Linux with schtasks and launchctl stubbed
     ├── test_changed_during_copy.py
     ├── test_clock_change.py
     ├── test_close_midrun.py
@@ -596,6 +627,7 @@ utility-tool/
     ├── test_target_failures.py
     ├── test_task_xml.py        the Windows task definition (battery, missed-start, trigger, action, escaping, golden XML) and register_task, with schtasks stubbed
     ├── test_tokens.py
+    ├── test_ui_catchup.py      the real Backup page keeps the catch-up task in step with the job list (add, edit to manual, delete) through the harness's scheduler recorder
     ├── test_ui_smoke.py
     ├── ui_harness.py           not a test: the isolation fixture the UI smoke test (and later UI tests) boot the real app with
     ├── test_utc_order.py

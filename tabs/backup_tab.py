@@ -1540,20 +1540,29 @@ class BackupTab(QtWidgets.QWidget):
             self._say(f"\"{job['name']}\" was not saved: {exc}", ok=False)
             return
         ok, detail = backup_utils.sync_task(job)
+        # Card 2YDbtx5z: the one sign-in catch-up task exists exactly while a
+        # scheduled job does, so every save (a new job, an edit, a switch to or
+        # from manual) re-syncs it. The job's own task is the primary one: a
+        # catch-up that could not be set up never fails the save, it only adds a
+        # sentence; on success nothing is added.
+        catchup_ok, catchup_detail = backup_utils.sync_catchup_task()
+        manual = job.get("schedule") == "manual"
         message = f"{verb} job \"{job['name']}\"."
-        if job.get("schedule") == "manual":
+        if manual:
             message += " It runs only when you press Run Now."
         elif ok:
             message += f" {backup_utils.registered_sentence()}"
         else:
             message += f" It could not be scheduled: {detail}"
-        self._say(message, ok=ok or job.get("schedule") == "manual")
+        if not catchup_ok:
+            message += f" The catch-up at sign-in could not be set up: {catchup_detail}"
+        self._say(message, ok=(ok and catchup_ok) or manual)
         self.refresh_backup()
         # Card 104: check the job against its drive before its first night.
         # The save line rides across the check and the remeasure after it
         # (`_backup_notice`); a clean tree adds no dialog.
         self._backup_notice = message
-        self._backup_notice_warn = not (ok or job.get("schedule") == "manual")
+        self._backup_notice_warn = not ((ok and catchup_ok) or manual)
         self._precheck(job, lambda _report: self.refresh_changes())
 
     def remove_backup_job(self, job: dict):
@@ -1585,24 +1594,30 @@ class BackupTab(QtWidgets.QWidget):
                       f"list: {exc}", ok=False)
             return
         self._changes.pop(job["id"], None)
+        # Card 2YDbtx5z: the last scheduled job going takes the catch-up task
+        # with it (read from the jobs file as it is now, after the removal).
+        catchup_ok, catchup_detail = backup_utils.sync_catchup_task()
         name = job.get("name")
+        good = True
         if job.get("schedule") == "manual":
             # A manual job never had a scheduled task to begin with, so
             # unregister_task's result says nothing about a real failure --
             # don't claim a task was removed that was never registered.
-            self._say(f"Removed job \"{name}\".")
+            text = f"Removed job \"{name}\"."
         elif task_ok:
-            self._say(f"Removed job \"{name}\" and its scheduled task.")
+            text = f"Removed job \"{name}\" and its scheduled task."
         else:
             # unregister_task's own "nothing to remove" case would also
             # report False, but a scheduled job (checked above) should have
             # had a task -- surface the failure instead of quietly claiming
             # removal, so a stray Task Scheduler entry doesn't go unnoticed.
-            self._say(
-                f"Removed job \"{name}\", but its Windows scheduled task "
-                f"could not be removed: {task_detail}. Check Task Scheduler.",
-                ok=False,
-            )
+            text = (f"Removed job \"{name}\", but its Windows scheduled task "
+                    f"could not be removed: {task_detail}. Check Task Scheduler.")
+            good = False
+        if not catchup_ok:
+            text += f" The catch-up at sign-in could not be updated: {catchup_detail}"
+            good = False
+        self._say(text, ok=good)
         self.refresh_backup()
 
     def _precheck(self, job: dict, then, run_text: str = "", check_open: bool = True):

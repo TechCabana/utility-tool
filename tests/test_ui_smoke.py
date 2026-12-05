@@ -203,9 +203,13 @@ def test_a_scheduled_job_reaches_only_the_stubbed_scheduler_under_its_own_name(
                        "the saved job's row and its pre-check")
         job_id = tab.jobs[0]["id"]
         if sys.platform == "win32":
-            created = [a for _k, a in ui.scheduler_calls if a[:2] == ["schtasks", "/create"]]
+            all_created = [a for _k, a in ui.scheduler_calls if a[:2] == ["schtasks", "/create"]]
+            # Card 2YDbtx5z: the job's own task, and the one sign-in catch-up task the
+            # first scheduled job brings with it (tests/test_ui_catchup.py has the rest).
+            assert sorted(a[a.index("/tn") + 1] for a in all_created) == sorted(
+                [scheduler.task_name(job_id), scheduler.CATCHUP_TASK_NAME])
+            created = [a for a in all_created if a[a.index("/tn") + 1] == scheduler.task_name(job_id)]
             assert len(created) == 1
-            assert created[0][created[0].index("/tn") + 1] == scheduler.task_name(job_id)
             # Card 9ey0qHdM: registered from a task XML (so the battery and missed-start
             # settings apply), the temp file is gone, and the save line says what that means.
             assert created[0][2] == "/xml" and "/sc" not in created[0] and "/st" not in created[0]
@@ -214,7 +218,8 @@ def test_a_scheduled_job_reaches_only_the_stubbed_scheduler_under_its_own_name(
                     "was off at the time, and it keeps running on battery.") in tab.backup_status.text()
         elif sys.platform == "darwin":
             booted = [a for _k, a in ui.scheduler_calls if a[0] == "bootstrap"]
-            assert len(booted) == 1 and scheduler.launchd_label(job_id) in booted[0][2]
+            assert len(booted) == 2 and scheduler.launchd_label(job_id) in booted[0][2]
+            assert scheduler.LAUNCHD_CATCHUP_LABEL in booted[1][2]       # card 2YDbtx5z
         else:
             assert ui.scheduler_calls == []          # no scheduler on this platform
     ui.run(scenario)

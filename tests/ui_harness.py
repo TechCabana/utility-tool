@@ -18,7 +18,9 @@
 #     `QSettings(org, app)` is the REGISTRY on Windows, whatever `setPath` says)
 #   * `utils.scheduler._run` and `._launchctl` (the OWNING module -- `backup_utils`
 #     is only a facade) are recorders: a read-only query is allowed, a task for a
-#     job that is not in the test's own jobs file raises and fails the test
+#     job that is not in the test's own jobs file raises and fails the test; the one
+#     sign-in catch-up task (card 2YDbtx5z) is allowed to be created only while the jobs
+#     file holds a scheduled job, and deleted only while it holds none
 #   * on teardown the real app-data folders and, on Windows, the real
 #     `HKCU\Software\TechCabana` key are compared with how they were at the start
 #
@@ -230,6 +232,27 @@ class UiSession:
         return any(name.endswith("_" + job_id) or name.endswith("." + job_id)
                    for job_id in self._job_ids_now())
 
+    def _scheduled_jobs_now(self) -> int:
+        """How many daily / weekly jobs THIS test's own jobs file holds right now."""
+        from utils import jobs_store
+        try:
+            return sum(1 for job in jobs_store.load_jobs()
+                       if job.get("schedule") in ("daily", "weekly"))
+        except Exception:
+            return 0
+
+    def _catchup_allowed(self, name: str, creating: bool) -> bool:
+        """Whether the sign-in catch-up task (card 2YDbtx5z) may be touched this way
+        NOW. Narrow on purpose: it is created only while the jobs file holds at least
+        one scheduled job, and deleted only while it holds none (the last one was
+        just removed, or there never was one). Any other call is a violation, so a
+        sync that registers it for a manual-only list, or deletes it while a
+        scheduled job exists, fails the test."""
+        from utils import scheduler
+        if name not in (scheduler.CATCHUP_TASK_NAME, scheduler.LAUNCHD_CATCHUP_LABEL):
+            return False
+        return (self._scheduled_jobs_now() > 0) == creating
+
     def _violation(self, message):
         self.scheduler_violations.append(message)
         raise SchedulerViolation(message)
@@ -241,7 +264,11 @@ class UiSession:
         if args[:2] == ["schtasks", "/query"]:
             return ("/tn" not in args), ""                    # read-only; no task "exists"
         if args[1:2] in (["/delete"], ["/create"]) and "/tn" in args:
-            if self._allowed_name(args[args.index("/tn") + 1]):
+            name = args[args.index("/tn") + 1]
+            if self._catchup_allowed(name, creating=args[1] == "/create"):
+                return (True, "SUCCESS") if args[1] == "/create" else (
+                    False, "ERROR: The system cannot find the file specified.")
+            if self._allowed_name(name):
                 if args[1] == "/delete":
                     return False, "ERROR: The system cannot find the file specified."
                 return True, "SUCCESS"
@@ -256,7 +283,9 @@ class UiSession:
             if args[0] == "bootstrap":
                 check_inside(target, tempfile.gettempdir(), "launchd plist")
                 target = os.path.basename(target)
-            if self._allowed_name(os.path.splitext(target)[0] if args[0] == "bootstrap" else target):
+            label = os.path.splitext(target)[0] if args[0] == "bootstrap" else target
+            if (self._allowed_name(label)
+                    or self._catchup_allowed(label, creating=args[0] == "bootstrap")):
                 return (True, "") if args[0] == "bootstrap" else (False, "")
         self._violation(f"launchctl was asked for something the test did not allow: {args}")
 

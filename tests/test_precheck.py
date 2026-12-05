@@ -903,6 +903,7 @@ def test_the_cli_and_the_save_flow_still_open_each_file(tab, tmp_path, monkeypat
 
     monkeypatch.setattr(scheduler, "_run", lambda *a, **k: pytest.fail("real scheduler"))
     monkeypatch.setattr(backup_utils, "sync_task", lambda job: (True, ""))
+    monkeypatch.setattr(backup_utils, "sync_catchup_task", lambda: (True, ""))   # card 2YDbtx5z
     started = capture_workers(tab, monkeypatch)
     tab._save_and_schedule(job, "Added")
     run_worker(started[0][1])

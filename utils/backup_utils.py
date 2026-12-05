@@ -84,4 +84,6 @@ from utils.scheduler import (  # noqa: F401
     _launchd_register, _launchd_unregister, LEGACY_LAUNCHD_PREFIX, LEGACY_TASK_PREFIX,
     _NO_WINDOW, register_task, registered_sentence, _run, schedule_label, scheduler_name,
     list_scheduled_tasks, sync_task, task_exists, task_name, task_xml, TASK_PREFIX, unregister_task, _xml_escape,
+    CATCHUP_TASK_NAME, catchup_task_xml, register_catchup_task, sync_catchup_task,
+    unregister_catchup_task,
 )

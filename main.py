@@ -1,5 +1,5 @@
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6 import QtWidgets, QtCore, QtGui
@@ -331,14 +331,7 @@ def run_backup_job_cli(job_id):
     previous run began and never finished, one `[WARN]` line says so first and
     the run goes ahead; it changes no exit code.
     """
-    from utils import backup_utils, runlog
-
-    def log_failure(cause, message, job=None):
-        """Leave a line in the app-level run log for a headless failure; the
-        log can never change the exit code (it swallows its own errors)."""
-        now = datetime.now()
-        runlog.append_run(job, {"ok": False, "cause": cause, "message": message},
-                          "scheduled", now, now, app_level=True)
+    from utils import backup_utils
 
     # A task registered before the rename can fire before the renamed app has
     # ever been opened, so the jobs file it needs may still be in the old
@@ -351,12 +344,35 @@ def run_backup_job_cli(job_id):
     except backup_utils.JobsFileCorrupt as exc:
         hint = f" Open {APP_NAME} to restore it." if exc.has_backup else ""
         print(f"[ERROR] {exc}{hint}", file=sys.stderr)
-        log_failure("jobs_file_damaged", f"{exc}{hint}")
+        _log_failure("jobs_file_damaged", f"{exc}{hint}")
         return 3
     if job is None:
         print(f"[ERROR] No backup job with id '{job_id}'")
-        log_failure("unknown_job", f"No backup job with id '{job_id}'")
+        _log_failure("unknown_job", f"No backup job with id '{job_id}'")
         return 2
+    return _run_headless_job(job, "scheduled")[0]
+
+
+def _log_failure(cause, message, job=None, trigger="scheduled"):
+    """Leave a line in the app-level run log for a headless failure; the log can
+    never change the exit code (it swallows its own errors)."""
+    from utils import runlog
+    now = datetime.now()
+    runlog.append_run(job, {"ok": False, "cause": cause, "message": message},
+                      trigger, now, now, app_level=True)
+
+
+def _run_headless_job(job, trigger):
+    """Run one already-loaded job the way a scheduled task does and return
+    `(exit code, message)`. The ONE body behind `--run-backup-job` (`trigger`
+    "scheduled") and the sign-in `--catch-up` (`trigger` "catchup"), so the two
+    cannot drift: the same interrupted-run notice, first-run pre-check, `[WARN]`
+    notes, automatic test restore and `record_run`. Exit codes as
+    `run_backup_job_cli` documents (0, 1, 3, 4); `message` is the run's own
+    message (or, for 3, the reason), which `--catch-up` quotes in a failure line.
+    """
+    from utils import backup_utils
+    job_id = job["id"]
     # Card 104: a job that was never pre-checked (made by an older version,
     # or scheduled before the check existed) gets one before its first
     # unattended run. It never blocks the run -- the backup's own failure
@@ -377,14 +393,14 @@ def run_backup_job_cli(job_id):
         checked["report"] = _first_run_precheck(job)
 
     result = backup_utils.run_job(
-        job, trigger="scheduled",
+        job, trigger=trigger,
         after_lock=None if "last_precheck" in job else check_first_run)
     first_check = checked.get("report")
     if result.get("busy"):
         # Not a result of this job: recording it would overwrite the real last
         # run's outcome with "failed: already running".
         print(f"[SKIPPED] {result.get('message', '')}", file=sys.stderr)
-        return 4
+        return 4, result.get("message", "")
     if first_check is not None:
         _record_precheck(job_id, first_check)
     try:
@@ -392,16 +408,16 @@ def run_backup_job_cli(job_id):
     except backup_utils.JobsFileCorrupt as exc:
         print(f"[ERROR] The backup ran ({result.get('message', '')}) but its "
               f"result could not be recorded: {exc}", file=sys.stderr)
-        log_failure("jobs_file_damaged", f"Result could not be recorded: {exc}", job)
-        return 3
+        _log_failure("jobs_file_damaged", f"Result could not be recorded: {exc}", job, trigger)
+        return 3, str(exc)
     except OSError as exc:
         # The jobs-file lock timed out or the file could not be written. The
         # run itself happened, so say how it went and exit on that; only the
         # job's stored last result is stale.
         print(("[OK] " if result.get("ok") else "[ERROR] ") + result.get("message", "")
               + f" This result could not be recorded: {exc}", file=sys.stderr)
-        log_failure("jobs_file_unavailable", f"Result could not be recorded: {exc}", job)
-        return 0 if result.get("ok") else 1
+        _log_failure("jobs_file_unavailable", f"Result could not be recorded: {exc}", job, trigger)
+        return (0 if result.get("ok") else 1), result.get("message", "")
     print(("[OK] " if result.get("ok") else "[ERROR] ") + result.get("message", ""))
     if result.get("ok") and result.get("not_copied"):
         # Silence is never success, but the exit code stays the run's own.
@@ -436,7 +452,61 @@ def run_backup_job_cli(job_id):
         more = test.get("failed", 0) - len(names)
         print(f"[WARN] Test restore found a problem: {', '.join(names)}"
               + (f" and {more} more" if more > 0 else ""), file=sys.stderr)
-    return 0 if result.get("ok") else 1
+    return (0 if result.get("ok") else 1), result.get("message", "")
+
+
+def catch_up_cli():
+    """Run every overdue scheduled backup with no GUI (`main.py --catch-up`),
+    print one line per job and return a process exit code. What the one per-user
+    sign-in task runs (`scheduler.sync_catchup_task`), so it opens no window.
+
+    Which jobs, and why, is `utils/catchup.py`'s: the status card's overdue rule,
+    never manual jobs, a missing drive or a busy job skipped rather than failed.
+    Each job runs through `_run_headless_job`, the body `--run-backup-job` uses,
+    with the run log's trigger "catchup". One catch-up at a time: a second one
+    finds the lock and exits 4.
+
+    Exit codes: 0 nothing was due, or every job was caught up or skipped; 1 at
+    least one backup failed (the others still ran); 3 the jobs file is damaged
+    (nothing more was run); 4 another catch-up is already running. 2 is not used.
+    """
+    from utils import backup_utils, catchup, locks
+    _safe_console()
+    migrate.migrate_data()  # as --run-backup-job: the jobs file may be pre-rename
+    try:
+        lock = locks.acquire(catchup.lock_path(), "catch-up")
+    except locks.LockBusy:
+        print("[SKIPPED] A catch-up is already running.", file=sys.stderr)
+        return 4
+    except OSError as exc:
+        print(f"[ERROR] Could not take the catch-up lock: {exc}", file=sys.stderr)
+        return 1
+    try:
+        try:
+            jobs = backup_utils.load_jobs()
+        except backup_utils.JobsFileCorrupt as exc:
+            hint = f" Open {APP_NAME} to restore it." if exc.has_backup else ""
+            print(f"[ERROR] {exc}{hint}", file=sys.stderr)
+            _log_failure("jobs_file_damaged", f"{exc}{hint}", trigger="catchup")
+            return 3
+        return catchup.catch_up(jobs, datetime.now(timezone.utc),
+                                lambda job: _run_headless_job(job, "catchup"))
+    finally:
+        lock.release()
+
+
+def sync_catchup_at_startup():
+    """Make the sign-in catch-up task match the stored jobs, once per GUI start.
+
+    Covers the jobs that were scheduled BEFORE the catch-up existed (their save
+    never ran the sync) and the one-time task migration (which re-registers each
+    job's own task). Idempotent; a failure is printed, never fatal. GUI start only,
+    like `migrate_tasks`: a headless run must not touch the scheduler.
+    """
+    from utils import backup_utils
+    ok, detail = backup_utils.sync_catchup_task()
+    if not ok:
+        print(f"[WARN] {detail}")
 
 
 def _safe_console():
@@ -653,7 +723,10 @@ HEADLESS_USAGE = (
     "       main.py --test-restore <job id>     (exit 0 passed, 2 no such job, 3 jobs file\n"
     "                                           damaged, 4 job is running, 5 problems found:\n"
     "                                           a sampled file did not match, 6 cannot be\n"
-    "                                           tested)")
+    "                                           tested)\n"
+    "       main.py --catch-up                  (exit 0 nothing to do or all caught up or skipped,\n"
+    "                                           1 a catch-up backup failed, 3 jobs file damaged,\n"
+    "                                           4 a catch-up is already running; 2 is not used)")
 
 
 def main() -> int:
@@ -669,6 +742,7 @@ def main() -> int:
     migrate.migrate_settings(QtCore.QSettings(ORG_NAME, LEGACY_APP_NAME), settings)
     migrate.migrate_data()
     task_failures = report_task_migration(migrate.migrate_tasks())
+    sync_catchup_at_startup()
     load_fonts()
     apply_theme(app, str(settings.value("ui/theme", "system")))
 
@@ -713,8 +787,11 @@ if __name__ == "__main__":
         sys.exit(release_hold_cli(sys.argv[2]))
     if len(sys.argv) >= 3 and sys.argv[1] == "--test-restore":
         sys.exit(test_restore_cli(sys.argv[2]))
+    if sys.argv[1:] == ["--catch-up"]:
+        sys.exit(catch_up_cli())
     if any(flag in sys.argv for flag in ("--run-backup-job", "--precheck-job",
-                                         "--release-hold", "--test-restore")):
+                                         "--release-hold", "--test-restore",
+                                         "--catch-up")):
         print(HEADLESS_USAGE)
         sys.exit(2)
     sys.exit(main())
