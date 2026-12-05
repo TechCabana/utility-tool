@@ -1000,6 +1000,15 @@ class BackupTab(QtWidgets.QWidget):
     nested in each job row.
     """
 
+    # Card QEKju5pw: what the window's attention banner listens to. `busy_changed`
+    # is True when an operation (a backup, a restore, a measurement) starts and
+    # False once the tab is idle again, i.e. after the run's own remeasure; the
+    # banner disables "Back up now" on it and runs its next queued backup on the
+    # False. `jobs_refreshed` follows every rebuild of the tables (a run, a save,
+    # a removal, the page opening), the one place the stored jobs change under it.
+    busy_changed = QtCore.Signal(bool)
+    jobs_refreshed = QtCore.Signal()
+
     def __init__(self):
         super().__init__()
         self.home = str(Path.home())
@@ -1053,6 +1062,13 @@ class BackupTab(QtWidgets.QWidget):
         """The moment the Protection column is judged at (aware UTC). A seam: a
         test replaces it to pin "ten days later" without touching the clock."""
         return datetime.now(timezone.utc)
+
+    def cached_versions(self, job_id) -> list:
+        """The version list the changes worker last read for `job_id`, or [] when
+        it has not read one yet. Never touches the disk: the banner calls this on
+        the UI thread, and `[]` makes `status.job_status` judge from the job's own
+        record, as the Protection column does before the worker has reported."""
+        return self._versions.get(job_id, [])
 
     def showEvent(self, event):
         """Load the jobs and measure their drift the first time Backup opens.
@@ -1336,6 +1352,7 @@ class BackupTab(QtWidgets.QWidget):
             row.edit_requested.connect(self.edit_backup_job)
             self.restore_layout.addWidget(row)
         self._set_backup_controls(enabled=self.backup_thread is None)
+        self.jobs_refreshed.emit()
 
     def _show_jobs_damaged(self, exc: "backup_utils.JobsFileCorrupt"):
         """Swap both tables for the damaged-file notice and say why."""
@@ -1352,6 +1369,7 @@ class BackupTab(QtWidgets.QWidget):
         self.start_empty_btn.setVisible(not exc.has_backup)
         self._set_backup_controls(enabled=self.backup_thread is None)
         self._say(str(exc), ok=False)
+        self.jobs_refreshed.emit()
 
     def restore_jobs_file(self):
         """Put the last good copy of the jobs file back, then reload."""
@@ -1858,6 +1876,7 @@ class BackupTab(QtWidgets.QWidget):
         self.backup_worker.finished.connect(self.on_backup_finished)
         self.backup_thread.started.connect(self.backup_worker.run)
         self.backup_thread.start()
+        self.busy_changed.emit(True)
 
     def on_backup_progress(self, done: int, total: int):
         self.backup_bar.setRange(0, total)
@@ -1887,6 +1906,10 @@ class BackupTab(QtWidgets.QWidget):
         if self._remeasure:
             self._remeasure = False
             self.refresh_changes()
+        if self.backup_thread is None:
+            # Idle: nothing started behind this one (a pre-check's run, the
+            # remeasure) -- the banner's queued backup may go now.
+            self.busy_changed.emit(False)
 
     def _finish_run(self, job: dict, result: dict):
         """Record the run, then queue a remeasure of what changed since it.

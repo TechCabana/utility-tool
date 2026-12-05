@@ -167,6 +167,45 @@ summary. On macOS the same thing is a per-user launchd agent, `com.techcabana.sa
 with `RunAtLoad` (no delay is available); written but never run on a Mac, like the rest of the
 launchd path. Linux has no scheduler here, so there is no sign-in task.
 
+**Failures are loud.** A scheduled backup runs with nobody at the machine, so a failure used to
+print one line and exit 1 where no one looks. Two things now make it visible:
+
+- **A Windows notification from the run itself.** When a scheduled run or a sign-in catch-up ends,
+  Safekeep raises one notification if the backup **failed** (or the job reads Interrupted), or
+  **finished but skipped files**. It names the backup and the reason in one line ("Safekeep: Family
+  photos needs attention" / "The last backup failed: The drive is full. The last good backup was 2
+  days ago."; "Safekeep: Docs finished with a note" / "3 files were not copied: a.txt, b.txt and 1 more."),
+  with file names only and no folder paths, at most 200 characters. It is raised by the run's own
+  process, so **the app does not need to be open**. Nothing is raised for a good backup, for the quiet
+  notes (files that changed while copying, shortcuts not followed, a held clean-up), for a backup you
+  cancelled, for one refused because it was already running, or for a drive that is simply not
+  connected (that is normal for a removable drive; after a day the job reads Overdue, which the banner
+  below shows). A backup you start with Back up now in the window raises none either: you are looking at it.
+  A catch-up raises at most three, and folds the rest into one "N more backups need attention".
+  It costs no dependency: a short Windows PowerShell script shows the toast, and the backup's name and
+  reason are handed to it in environment variables, never written into the command or the script, so a
+  hostile folder or file name cannot run anything. It can never change a run: the exit code and
+  every printed line are the same with or without it, a missing PowerShell or a failure is one line
+  in `logs/notify.log` (no names), and `SAFEKEEP_NO_NOTIFY=1` switches it off. The toast shows
+  "Windows PowerShell" as its source (it borrows that program's registration so Safekeep writes nothing to the
+  registry). macOS uses `osascript` and Linux does nothing; the macOS path has never been run on a Mac. To see one
+  now: `python -c "from utils.notify import notify; print(notify('Safekeep test', 'This is a test notification.'))"`
+  (prints `True` once it has been handed to Windows). The tests never raise a real notification; a
+  toast on a real desktop has not been looked at yet.
+- **A banner across the top of the window.** If any backup has Failed, been Interrupted or gone Overdue,
+  the window shows one line on every page, "Family photos needs attention: The last backup failed: ..." or,
+  for several, "3 backups need attention: A (Failed), B (Overdue by 4 days), and C (Failed)" (three names
+  at most, then "and N more"; hover for every reason). It has **no close button**: it stays until the
+  condition clears and goes by itself. Waiting for drive, Never run, Not verified, a cancelled run and
+  a running backup do not raise it. **Back up now** switches to the Backup page and runs the affected
+  backups one after another through the page's own Run (the same lock and progress; never two at once;
+  it waits for an operation already under way, and is greyed with "A backup is already running"
+  meanwhile). It is judged when the window opens, after every run, save and removal, and every five
+  minutes (a backup goes Overdue with the clock, not with an event). It never reads a backup drive
+  itself: it uses the job's own record and the version list the Backup page last read, so on a fresh
+  start a job from a build older than `last_finished_utc` may not show until the Backup page has loaded
+  once. Not yet looked at on a real display.
+
 ### Everyday use
 
 | Task | Command |
@@ -563,6 +602,7 @@ utility-tool/
 │   ├── backup_tab.py       backup jobs table, Restore table, job dialog, worker thread
 │   └── settings_tab.py     appearance (theme) and about
 ├── widgets/               reusable Qt widgets shared across tabs
+│   ├── attention_banner.py the banner across the top of the window: what needs attention, and Back up now
 │   ├── common.py           page header, card, ConfirmDialog, EmptyState
 │   ├── icons.py            SVG -> QIcon, recoloured per theme
 │   └── motion.py           the one fade, reduced-motion aware
@@ -577,7 +617,9 @@ utility-tool/
 │   ├── restore_test.py     test restore: restore a random sample to a temp folder, re-read it, compare with the manifest
 │   ├── runner.py           run_job and changes-since
 │   ├── runlog.py           per-job run log, one JSON line per run, newest 200 kept
+│   ├── attention.py        which backups the window's banner is for (Failed, Interrupted, Overdue) and its words, read from status.py
 │   ├── catchup.py          which overdue scheduled jobs the sign-in catch-up runs, and how it walks them
+│   ├── notify.py           the Windows notification a failed or leaky scheduled run raises (PowerShell toast; text passed in the environment, never in the script)
 │   ├── status.py           one protection status per job (Protected, Overdue, Failed, ...), the schedule's "due" rule, plain-language durations
 │   ├── scheduler.py        Windows Task Scheduler and macOS launchd registration
 │   ├── activity.py         short log of recent runs shown on Home
@@ -585,11 +627,12 @@ utility-tool/
 │   ├── locks.py            cross-process lock files: one run per job, one writer of the jobs file
 │   └── migrate.py          one-time copy of data, tasks and settings from the UtilityTool name
 └── tests/                 pytest suite over utils/ and styles/ (Qt-free layer only, see Testing)
-    ├── conftest.py         keeps every test's jobs file, locks and run logs out of the real app-data folder (APPDATA on Windows, HOME and XDG_CONFIG_HOME elsewhere, asserted at session start); switches the automatic test restore off except in test_restore_test.py; clears read-only marks under the temp folder when the session ends
+    ├── conftest.py         keeps every test's jobs file, locks and run logs out of the real app-data folder (APPDATA on Windows, HOME and XDG_CONFIG_HOME elsewhere, asserted at session start); switches the automatic test restore off except in test_restore_test.py; switches desktop notifications off for the whole session (`SAFEKEEP_NO_NOTIFY`, inherited by child processes) and makes the one place that would launch PowerShell fail any test that reaches it; clears read-only marks under the temp folder when the session ends
     ├── helpers.py          clears or reads the read-only mark on files inside finished versions; the app-data folder a headless child process uses
     ├── test_backup_utils.py
     ├── test_activity.py
     ├── test_cancelled_outcome.py
+    ├── test_attention.py       which states raise the banner (failed, interrupted, overdue; not waiting for drive, never run, cancelled, not verified), its one-, two-, three- and many-job words, no disk read, junk
     ├── test_catchup.py         the sign-in catch-up: exactly the overdue scheduled jobs are selected, each runs through run_job and is recorded with trigger `catchup`, a busy job or missing drive is skipped, exit codes, the one-at-a-time lock, one real `main.py --catch-up` process
     ├── test_catchup_task.py    the logon task definition (trigger, user, delay, principal, settings, action, golden XML), sync_catchup_task on Windows/macOS/Linux with schtasks and launchctl stubbed
     ├── test_changed_during_copy.py
@@ -622,11 +665,13 @@ utility-tool/
     ├── test_skipped_status.py
     ├── test_source_vanishes.py
     ├── test_status.py          every protection state, precedence row and boundary from fixed jobs and a fixed `now`; `last_cause` stored and cleared
+    ├── test_notify.py          what raises a notification and what does not (failed, interrupted, skipped files; not ok, cancelled, drive missing, busy, manual), the cap of three per catch-up, a broken notifier changes no exit code or output, the command line is constant and hostile text lives only in the environment, the PowerShell script parses and its XML builder neutralises hostile text (Windows), macOS argv, no real notification ever
     ├── test_stored_outcome_word.py
     ├── test_sweep.py
     ├── test_target_failures.py
     ├── test_task_xml.py        the Windows task definition (battery, missed-start, trigger, action, escaping, golden XML) and register_task, with schtasks stubbed
     ├── test_tokens.py
+    ├── test_ui_attention.py    the real window's banner: shown for a failed, interrupted or overdue job and not for the others, on every page, no dismiss control, clears by itself, Back up now (one job, several one after another, waits while busy), keyboard, themes, wrapping at 940 px
     ├── test_ui_catchup.py      the real Backup page keeps the catch-up task in step with the job list (add, edit to manual, delete) through the harness's scheduler recorder
     ├── test_ui_smoke.py
     ├── ui_harness.py           not a test: the isolation fixture the UI smoke test (and later UI tests) boot the real app with

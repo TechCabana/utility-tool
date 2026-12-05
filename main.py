@@ -8,9 +8,10 @@ from styles import tokens
 from tabs.backup_tab import BackupTab
 from tabs.home_tab import HomeTab
 from tabs.settings_tab import SettingsTab
-from utils import migrate
+from utils import attention, backup_utils, migrate
 from utils.fs_utils import APP_NAME, LEGACY_APP_NAME
 from widgets import icons
+from widgets.attention_banner import AttentionBanner
 from widgets.motion import fade_in, motion_enabled
 
 __version__ = "1.0.0"
@@ -21,6 +22,14 @@ __version__ = "1.0.0"
 BASE_DIR = Path(__file__).resolve().parent
 
 ORG_NAME = "TechCabana"
+
+# How often the attention banner re-reads the jobs file on its own. Overdue is
+# the one state that arrives with the clock rather than with an event: an app
+# left open over a night would otherwise never notice a backup went late. The
+# read is the jobs file plus one status per job (no target is listed), so a slow
+# tick is enough and costs nothing. `MainWindow.attention_timer` is a plain
+# attribute so a test can stop it and never depends on it.
+ATTENTION_REFRESH_MS = 5 * 60 * 1000
 
 # One row per sidebar entry: label, icon, and the stacked-widget index. The
 # tuple is the single definition of navigation -- the buttons, the Ctrl+N
@@ -69,17 +78,28 @@ class MainWindow(QtWidgets.QMainWindow):
 
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
-        root = QtWidgets.QHBoxLayout(central)
-        root.setContentsMargins(tokens.SPACE_BLOCK, tokens.SPACE_BLOCK,
-                                tokens.SPACE_BLOCK, tokens.SPACE_BLOCK)
+        outer = QtWidgets.QVBoxLayout(central)
+        outer.setContentsMargins(tokens.SPACE_BLOCK, tokens.SPACE_BLOCK,
+                                 tokens.SPACE_BLOCK, tokens.SPACE_BLOCK)
+        outer.setSpacing(tokens.SPACE_BLOCK)
+
+        # Card QEKju5pw: the banner is built FIRST so it is first in the Tab
+        # order (the very top of the window, before the sidebar and the page),
+        # and sits above both so it shows on every page.
+        self.attention_banner = AttentionBanner()
+        outer.addWidget(self.attention_banner)
+
+        root = QtWidgets.QHBoxLayout()
         root.setSpacing(tokens.SPACE_BLOCK)
+        outer.addLayout(root, 1)
 
         root.addWidget(self._build_sidebar())
 
         self.stacked = QtWidgets.QStackedWidget()
         self.home_tab = HomeTab()
+        self.backup_tab = BackupTab()
         self.settings_tab = SettingsTab(self.settings)
-        for page in (self.home_tab, BackupTab(), self.settings_tab):
+        for page in (self.home_tab, self.backup_tab, self.settings_tab):
             self.stacked.addWidget(page)
         root.addWidget(self.stacked, 1)
 
@@ -97,6 +117,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self.go_to_tab(start_index if 0 <= start_index < len(NAV) else 0, animate=False)
 
         apply_card_shadows(central, active_palette())
+
+        # The attention banner (card QEKju5pw): re-judged whenever the Backup page
+        # rebuilds its tables (a run, a save, a removal, the page opening), when an
+        # operation starts or ends, and on a slow timer for the clock.
+        self._attention_queue = []          # job ids "Back up now" still has to run
+        self._closing = False
+        self.attention_banner.back_up_requested.connect(self.back_up_attention)
+        self.backup_tab.jobs_refreshed.connect(self.refresh_attention)
+        self.backup_tab.busy_changed.connect(self._operation_changed)
+        self.attention_timer = QtCore.QTimer(self)
+        self.attention_timer.setInterval(ATTENTION_REFRESH_MS)
+        self.attention_timer.timeout.connect(self.refresh_attention)
+        self.attention_timer.start()
+        self.refresh_attention()
+        # The banner's button is first in the Tab order, and Qt gives a new window's
+        # first focusable widget the initial focus -- a stray Space would then start a
+        # backup. Hand the initial focus to the current page's sidebar entry instead
+        # (where it used to land), so the banner never takes focus by being there.
+        self.nav_group.checkedButton().setFocus()
 
     # -- construction ----------------------------------------------------
     def _build_sidebar(self) -> QtWidgets.QFrame:
@@ -163,6 +202,63 @@ class MainWindow(QtWidgets.QMainWindow):
         for button in self.buttons:
             button.apply_theme(palette)
 
+    # -- attention banner ------------------------------------------------
+    def attention_items(self) -> list:
+        """The backups that need the banner right now (`utils/attention.py`).
+
+        Reads the jobs file (the Backup page does the same on the UI thread) and
+        judges each job from its own record plus the version list the page's
+        worker last cached -- never the target's disk, which on a dead network
+        share would freeze the window. A damaged jobs file gives none: the Backup
+        page shows its own notice for that.
+        """
+        try:
+            jobs = backup_utils.load_jobs()
+        except (backup_utils.JobsFileCorrupt, OSError):
+            return []
+        return attention.attention_items(jobs, self.backup_tab.now(),
+                                         self.backup_tab.cached_versions)
+
+    def refresh_attention(self):
+        """Show or hide the banner for what needs attention now. It has no close
+        button: it stays while any backup needs attention and goes when none does."""
+        self.attention_banner.show_banner(attention.banner_for(self.attention_items()))
+        self.attention_banner.set_busy(self.backup_tab.backup_thread is not None)
+
+    def _operation_changed(self, busy: bool):
+        """The Backup page started or finished an operation: lock or unlock the
+        banner's button, and once idle re-judge and run the next queued backup."""
+        self.attention_banner.set_busy(busy)
+        if not busy:
+            self.refresh_attention()
+            self._advance_attention_queue()
+
+    def back_up_attention(self):
+        """"Back up now": queue every backup that needs attention and run them one
+        after another through the Backup page's own run path (same lock, same
+        worker, same status line), showing that page so the person sees it."""
+        if self._closing or self.backup_tab.backup_thread is not None:
+            return
+        self._attention_queue = [item.job_id for item in self.attention_items()]
+        self.go_to_tab(self.stacked.indexOf(self.backup_tab))
+        self._advance_attention_queue()
+
+    def _advance_attention_queue(self):
+        """Start the next queued backup, if the Backup page is free. Called when
+        "Back up now" is pressed and again each time the page becomes idle, so a
+        backup that could not start because an operation was running goes when
+        that one finishes, and never two at once. A backup that no longer needs
+        attention by its turn is dropped; a closing window runs nothing."""
+        tab = self.backup_tab
+        while self._attention_queue and not self._closing and tab.backup_thread is None:
+            job_id = self._attention_queue.pop(0)
+            if job_id not in {item.job_id for item in self.attention_items()}:
+                continue
+            job = backup_utils.get_job(job_id)
+            if job is not None:
+                tab.run_backup_job(job)
+                return
+
     # -- theme -----------------------------------------------------------
     def _theme_chosen(self, choice: str):
         self.settings.setValue("ui/theme", choice)
@@ -178,6 +274,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # -- lifecycle -------------------------------------------------------
     def closeEvent(self, event):
+        # Nothing may start a backup from a window that is going away.
+        self._closing = True
+        self._attention_queue.clear()
+        self.attention_timer.stop()
         # Window state is remembered because reopening a tool to the size and
         # screen you left it on is the difference between an app and a script.
         self.settings.setValue("ui/geometry", self.saveGeometry())
@@ -404,7 +504,7 @@ def _run_headless_job(job, trigger):
     if first_check is not None:
         _record_precheck(job_id, first_check)
     try:
-        backup_utils.record_run(job_id, result)
+        stored = backup_utils.record_run(job_id, result)
     except backup_utils.JobsFileCorrupt as exc:
         print(f"[ERROR] The backup ran ({result.get('message', '')}) but its "
               f"result could not be recorded: {exc}", file=sys.stderr)
@@ -452,7 +552,23 @@ def _run_headless_job(job, trigger):
         more = test.get("failed", 0) - len(names)
         print(f"[WARN] Test restore found a problem: {', '.join(names)}"
               + (f" and {more} more" if more > 0 else ""), file=sys.stderr)
+    _notify_outcome(stored, result, trigger)
     return (0 if result.get("ok") else 1), result.get("message", "")
+
+
+def _notify_outcome(stored, result, trigger):
+    """Card QEKju5pw: raise a desktop notification for a finished run that failed
+    or left files behind (`utils/notify.py` says which), judged from the job as
+    `record_run` stored it. Called last, after every line of the run's own output,
+    and swallows everything: a notification can never change an exit code or a
+    printed line. A run recorded for no job (`stored` is None) has nothing to name.
+    """
+    try:
+        from utils import notify
+        if stored is not None:
+            notify.notify_run(stored, result, datetime.now(timezone.utc), trigger)
+    except Exception:  # the notifier's own failures are logged by it; nothing may escape
+        pass
 
 
 def catch_up_cli():
@@ -470,7 +586,7 @@ def catch_up_cli():
     least one backup failed (the others still ran); 3 the jobs file is damaged
     (nothing more was run); 4 another catch-up is already running. 2 is not used.
     """
-    from utils import backup_utils, catchup, locks
+    from utils import backup_utils, catchup, locks, notify
     _safe_console()
     migrate.migrate_data()  # as --run-backup-job: the jobs file may be pre-rename
     try:
@@ -489,8 +605,10 @@ def catch_up_cli():
             print(f"[ERROR] {exc}{hint}", file=sys.stderr)
             _log_failure("jobs_file_damaged", f"{exc}{hint}", trigger="catchup")
             return 3
-        return catchup.catch_up(jobs, datetime.now(timezone.utc),
-                                lambda job: _run_headless_job(job, "catchup"))
+        # At most a few toasts for the whole walk; the rest fold into one.
+        with notify.batch():
+            return catchup.catch_up(jobs, datetime.now(timezone.utc),
+                                    lambda job: _run_headless_job(job, "catchup"))
     finally:
         lock.release()
 

@@ -142,6 +142,28 @@ QFrame#ActionBar {
     border-radius: @@radius_m@@;
 }
 
+/* The attention banner across the top of the window (card QEKju5pw): a backup
+   failed, was interrupted or is overdue. A bar like ActionBar, with a stripe on
+   its left edge that carries the severity: error for a failure, warn when the
+   only problem is lateness. Tokens only; the text stays the body colour, since
+   the stripe and the words already say it. */
+QFrame#AttentionBanner {
+    background-color: @@bg_elev@@;
+    border: 1px solid @@border_strong@@;
+    border-left: 4px solid @@error@@;
+    border-radius: @@radius_s@@;
+}
+
+QFrame#AttentionBanner[severity="warn"] {
+    border-left-color: @@warn@@;
+}
+
+QLabel#AttentionText {
+    color: @@text@@;
+    font-size: @@size_body@@;
+    font-weight: @@weight_label@@;
+}
+
 /* ===== Typography ===== */
 QLabel {
     background: transparent;

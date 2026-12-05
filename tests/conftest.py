@@ -27,6 +27,14 @@ if os.name != "nt":
     os.environ["XDG_CONFIG_HOME"] = os.path.join(_SESSION_APPDATA, ".config")
 atexit.register(shutil.rmtree, _SESSION_APPDATA, ignore_errors=True)
 
+# Card QEKju5pw: NO test may raise a real desktop notification. Many tests run a
+# failing job through `main._run_headless_job` (in this process or in a child
+# `python main.py --run-backup-job`), and a failed scheduled run notifies. The
+# kill switch is an environment variable so a child process inherits it; the
+# notifier's own tests remove it for one test at a time and replace the one
+# process-spawning seam (see `no_real_notification` below).
+os.environ["SAFEKEEP_NO_NOTIFY"] = "1"
+
 
 def _inside(path: str, root: str) -> bool:
     """Whether `path` is `root` or below it, links resolved and case folded."""
@@ -50,6 +58,27 @@ if os.name != "nt":
 from utils import copying, jobs_store, restore_test, runlog  # noqa: E402
 
 assert _inside(jobs_store.JOBS_FILE, _SESSION_APPDATA), jobs_store.JOBS_FILE
+
+
+@pytest.fixture(autouse=True)
+def no_real_notification(monkeypatch):
+    """Second line of defence behind the kill switch above: the one place the
+    notifier spawns a process (`utils.notify._run_process`) fails the test if it
+    is ever reached, so an unset switch or a test that clears it by mistake
+    raises an error instead of a toast on the owner's desktop. A test of the
+    notifier replaces it with a recorder of its own."""
+    from utils import notify
+
+    attempts = []
+
+    def refuse(argv, env, timeout):
+        # Recorded AND raised: `notify` swallows every exception (by design), so
+        # raising alone would let the attempt pass unnoticed; the teardown fails.
+        attempts.append(list(argv[:1]))
+        raise AssertionError(f"a test tried to launch a real notification: {argv[:1]}")
+    monkeypatch.setattr(notify, "_run_process", refuse)
+    yield
+    assert attempts == [], f"a test launched a real notification: {attempts}"
 
 
 @pytest.fixture(autouse=True)
