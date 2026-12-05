@@ -543,6 +543,8 @@ utility-tool/
     ├── test_sweep.py
     ├── test_target_failures.py
     ├── test_tokens.py
+    ├── test_ui_smoke.py
+    ├── ui_harness.py           not a test: the isolation fixture the UI smoke test (and later UI tests) boot the real app with
     ├── test_utc_order.py
     ├── test_verify.py
     └── test_verify_modes.py
@@ -570,10 +572,9 @@ pytest tests/
 Covers mainly the Qt-free layer (`utils/backup_utils.py` and the modules it re-exports, `utils/precheck.py`, `utils/restore_test.py`, `utils/runlog.py`, `utils/locks.py`, `utils/activity.py`,
 `utils/fs_utils.py`, `utils/migrate.py` and the design tokens in `styles/tokens.py`), using real `tmp_path` files;
 the scheduler, free space and volume identity are injected rather than touched. Every test
-passes; a full run takes several minutes (about six on a Windows desktop), since several tests wait a second for a distinct version stamp and some start real processes. A few tests drive parts of the Backup screen offscreen (its pre-check, release and interrupted-run paths), but most of the Qt-driven `tabs/` layer (including the Backup screen's
-worker thread and UI) has no automated coverage and stays manually
+passes; a full run takes several minutes (about six on a Windows desktop), since several tests wait a second for a distinct version stamp and some start real processes. Many tests drive the real Backup screen offscreen (its pre-check, release, interrupted-run, restore and close-mid-run paths), but how the screens look and lay out stays manually
 verified, per the [Verify](#4-verify) and [If it does not work](#if-it-does-not-work) steps
-above.
+above. `tests/test_ui_smoke.py` is the headless UI smoke test: it boots the whole app through `main.main()` on Qt's `offscreen` platform and drives it from the real event loop (the sidebar, adding and running a job on the real worker thread to a verified version, the damaged-jobs-file notice with Add disabled, both themes), on top of `tests/ui_harness.py`, the isolation fixture that future UI tests should use: every `QSettings` becomes a temp ini file, the OS scheduler is a recorder that refuses any task the test did not create, and the test fails if the real app-data folders or `HKCU\Software\TechCabana` changed. It skips itself where Qt has no `offscreen` platform plugin.
 
 **Continuous integration.** `.github/workflows/tests.yml` runs `python -m pytest tests/ -q` on
 `windows-latest` and `macos-latest`, each on Python 3.10 and 3.12, for every push to `main` and
