@@ -96,6 +96,9 @@ def test_the_job_form_save_goes_through_the_settings_only_path(stale_row, monkey
         raise AssertionError("the real scheduler must not run in a test")
     monkeypatch.setattr(scheduler, "_run", no_scheduler)
     monkeypatch.setattr(backup_utils, "sync_task", lambda job: (True, ""))
+    # Card 2YDbtx5z's sign-in catch-up sync swallows every exception, so the stub
+    # above would raise unseen inside it (and on a Mac it is never reached at all).
+    monkeypatch.setattr(backup_utils, "sync_catchup_task", lambda: (True, ""))
     tab = backup_tab.BackupTab()
     monkeypatch.setattr(tab, "_precheck", lambda *args, **kwargs: None)
 

@@ -830,6 +830,7 @@ def test_saving_a_job_prechecks_it_then_remeasures(tab, tmp_path, monkeypatch):
         raise AssertionError("the real scheduler must not run in a test")
     monkeypatch.setattr(scheduler, "_run", no_scheduler)
     monkeypatch.setattr(backup_utils, "sync_task", lambda job: (True, ""))
+    monkeypatch.setattr(backup_utils, "sync_catchup_task", lambda: (True, ""))   # card 2YDbtx5z
     remeasured = []
     monkeypatch.setattr(tab, "refresh_changes", lambda: remeasured.append(1))
     job = make_job(tmp_path)

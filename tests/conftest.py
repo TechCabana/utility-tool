@@ -81,6 +81,42 @@ def no_real_notification(monkeypatch):
     assert attempts == [], f"a test launched a real notification: {attempts}"
 
 
+class _SchedulerProcessGuard:
+    """Stands in for `utils.scheduler.subprocess`: every attribute is the real
+    module's except `run`, which records the attempt and raises."""
+
+    def __init__(self, real, attempts):
+        self._real, self._attempts = real, attempts
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def run(self, args, *_args, **_kwargs):
+        """Refuse to spawn `schtasks` / `launchctl`; remember who asked."""
+        self._attempts.append(list(args)[:4])
+        raise AssertionError(f"a test reached the real OS scheduler: {list(args)[:4]}")
+
+
+@pytest.fixture(autouse=True)
+def no_real_scheduler(monkeypatch):
+    """No test may reach the REAL `schtasks` or `launchctl` (review gate, batch 8).
+
+    Tests stub `utils.scheduler._run` (schtasks), but `register_task`,
+    `sync_catchup_task` and friends take the launchd branch on a Mac, where a
+    `_run` stub is never reached and `launchctl bootout gui/<uid> <label>` runs for
+    real -- the HOME redirect above moves the plist files, not the launchd domain,
+    so it would unload the owner's own agent. This guard sits under BOTH branches,
+    on the one module attribute they spawn through. Recorded AND raised, because
+    `sync_catchup_task` swallows every exception by contract; the teardown fails.
+    A test that stubs `_run` / `_launchctl` never reaches it."""
+    from utils import scheduler
+
+    attempts = []
+    monkeypatch.setattr(scheduler, "subprocess", _SchedulerProcessGuard(scheduler.subprocess, attempts))
+    yield
+    assert attempts == [], f"a test reached the real OS scheduler: {attempts}"
+
+
 @pytest.fixture(autouse=True)
 def isolated_locks_dir(tmp_path_factory, monkeypatch):
     """Point backup_utils at a throwaway locks folder and return its path."""
