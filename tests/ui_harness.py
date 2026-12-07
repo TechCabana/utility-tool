@@ -20,7 +20,11 @@
 #     is only a facade) are recorders: a read-only query is allowed, a task for a
 #     job that is not in the test's own jobs file raises and fails the test; the one
 #     sign-in catch-up task (card 2YDbtx5z) is allowed to be created only while the jobs
-#     file holds a scheduled job, and deleted only while it holds none
+#     file holds a scheduled job, and deleted only while it holds none. launchd
+#     replaces an agent as `bootout` then `bootstrap`, so there a catch-up `bootout`
+#     while a scheduled job exists is allowed ONLY as the first half of that pair:
+#     one that is never followed by its `bootstrap` fails the test
+#   * the launchd plist paths resolve inside the system temp folder (asserted)
 #   * on teardown the real app-data folders and, on Windows, the real
 #     `HKCU\Software\TechCabana` key are compared with how they were at the start
 #
@@ -46,6 +50,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 import pytest
 
@@ -179,6 +184,20 @@ def registry_subkeys():
         return None
 
 
+# --- which scheduler the app sees --------------------------------------------------
+
+@pytest.fixture(params=["win32", "darwin"])
+def scheduler_os(request, monkeypatch):
+    """Pin the platform `utils.scheduler` believes it is on, so a test of what is
+    asked of the OS scheduler means the same thing on every machine and both shapes
+    (schtasks, launchd) are exercised everywhere. Only the owning module's `sys` is
+    swapped. A test parametrizes it indirectly to add "linux"."""
+    from utils import scheduler
+    monkeypatch.setattr(scheduler, "sys",
+                        types.SimpleNamespace(platform=request.param, executable=sys.executable))
+    return request.param
+
+
 # --- the session ------------------------------------------------------------------
 
 class _Wait:
@@ -199,6 +218,7 @@ class UiSession:
         self.settings_made = []      # (org, app, fileName) of every QSettings built
         self.scheduler_calls = []    # (kind, args) of every call the stub saw
         self.scheduler_violations = []
+        self._catchup_booted_out = False   # launchd: a re-register half done
         self.phases = []             # run_job's phases, in order
         self.run_results = []        # run_job's result dicts
         self.slot_errors = []        # exceptions that escaped a slot / event handler
@@ -260,7 +280,8 @@ class UiSession:
         one scheduled job, and deleted only while it holds none (the last one was
         just removed, or there never was one). Any other call is a violation, so a
         sync that registers it for a manual-only list, or deletes it while a
-        scheduled job exists, fails the test."""
+        scheduled job exists, fails the test. (schtasks replaces with one `/create /f`;
+        launchd needs two calls, judged by `fake_launchctl`.)"""
         from utils import scheduler
         if name not in (scheduler.CATCHUP_TASK_NAME, scheduler.LAUNCHD_CATCHUP_LABEL):
             return False
@@ -288,19 +309,45 @@ class UiSession:
         self._violation(f"schtasks was asked for something the test did not allow: {args}")
 
     def fake_launchctl(self, args):
-        """Stands in for `scheduler._launchctl` (macOS)."""
+        """Stands in for `scheduler._launchctl` (macOS): `bootout <domain> <label>`
+        and `bootstrap <domain> <plist>`, for this test's own jobs or the catch-up."""
         args = list(args)
         self.scheduler_calls.append(("launchctl", args))
-        if args and args[0] in ("bootout", "bootstrap") and len(args) == 3:
-            target = args[2]
-            if args[0] == "bootstrap":
-                check_inside(target, tempfile.gettempdir(), "launchd plist")
-                target = os.path.basename(target)
-            label = os.path.splitext(target)[0] if args[0] == "bootstrap" else target
-            if (self._allowed_name(label)
-                    or self._catchup_allowed(label, creating=args[0] == "bootstrap")):
-                return (True, "") if args[0] == "bootstrap" else (False, "")
+        if len(args) == 3 and args[0] in ("bootout", "bootstrap"):
+            creating = args[0] == "bootstrap"
+            label = args[2]
+            if creating:
+                if not inside(args[2], tempfile.gettempdir()):
+                    self._violation(f"launchctl was given a plist outside the temp folder: {args}")
+                label = os.path.splitext(os.path.basename(args[2]))[0]
+            if self._allowed_name(label) or self._launchd_catchup_allowed(label, creating):
+                return (True, "") if creating else (False, "")
         self._violation(f"launchctl was asked for something the test did not allow: {args}")
+
+    def _launchd_catchup_allowed(self, label: str, creating: bool) -> bool:
+        """The catch-up rule in launchd's shape. `bootstrap`: only while a scheduled
+        job exists. `bootout`: a removal when there is none, otherwise the first half
+        of a re-register, which `scheduler_problems` holds to its `bootstrap`; a
+        second `bootout` before that is a violation."""
+        from utils import scheduler
+        if label != scheduler.LAUNCHD_CATCHUP_LABEL:
+            return False
+        if creating:
+            if not self._catchup_allowed(label, creating=True):
+                return False
+            self._catchup_booted_out = False
+            return True
+        if self._catchup_booted_out:
+            return False
+        self._catchup_booted_out = self._scheduled_jobs_now() > 0
+        return True
+
+    def scheduler_problems(self) -> list:
+        """Every violation so far, plus a catch-up that was booted out while a
+        scheduled job existed and never loaded again (that is a deletion)."""
+        unfinished = (["the catch-up was booted out while a scheduled job exists and was "
+                       "never bootstrapped again"] if self._catchup_booted_out else [])
+        return self.scheduler_violations + unfinished
 
     # -- the settings factory ---------------------------------------------------------
     def make_settings(self, *args):
@@ -459,6 +506,9 @@ def ui(tmp_path, monkeypatch):
     check_inside(fs_utils.app_dir(), temp_base, "app_dir()")
     check_inside(jobs_store._locks_dir(), temp_base, "the locks folder")
     check_inside(runlog._logs_dir(), temp_base, "the run-log folder")
+    # The launchd branch writes its plist before any call the recorders see.
+    check_inside(scheduler.launchd_plist_path("x"), temp_base, "the launchd job plists")
+    check_inside(scheduler.launchd_catchup_plist_path(), temp_base, "the launchd catch-up plist")
     real_before, registry_before = snapshot_real_folders(), registry_subkeys()
 
     session = UiSession(app, root, monkeypatch)
@@ -507,6 +557,6 @@ def ui(tmp_path, monkeypatch):
         real.setPath(real.Format.IniFormat, real.Scope.UserScope, default_path)
 
     # --- nothing stray: reached only when the test body itself did not raise ---------------
-    assert session.scheduler_violations == [], session.scheduler_violations
+    assert session.scheduler_problems() == [], session.scheduler_problems()
     assert snapshot_real_folders() == real_before, "the real app-data folders changed"
     assert registry_subkeys() == registry_before, "HKCU\\Software\\TechCabana changed"

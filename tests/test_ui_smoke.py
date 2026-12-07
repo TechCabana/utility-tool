@@ -10,6 +10,7 @@
 #     with a verified version on disk, byte-identical to the source, the phases
 #     "copying" then "verifying" were reported, and the row says OK in the OK style
 #   * a scheduled (daily) job reaches the stubbed OS scheduler with its own task name
+#     (the scheduler assertions run once per platform shape, pinned by `scheduler_os`)
 #   * a truncated jobs file shows the damaged notice with Add disabled, and the same
 #     widgets flip back when the file is healthy (the positive control)
 #   * both themes build a stylesheet, switching changes the SAME live app's sheet,
@@ -20,11 +21,12 @@
 # registry or the real Task Scheduler; the fixture asserts that on teardown.
 import os
 import sys
+import tempfile
 
 import pytest
 
 from ui_harness import (IsolationError, SchedulerViolation, UiStall, check_inside,  # noqa: F401
-                        require_qapp, ui)
+                        require_qapp, scheduler_os, ui)
 
 APP = require_qapp()
 
@@ -134,8 +136,9 @@ def test_the_sidebar_is_exactly_home_backup_settings_and_each_entry_opens_its_pa
 
 # --- add a job, run it, see it verified ---------------------------------------------------
 
+@pytest.mark.parametrize("scheduler_os", ["win32", "darwin", "linux"], indirect=True)
 def test_adding_a_job_and_running_it_ends_with_a_verified_version_and_an_ok_row(
-        ui, tmp_path, monkeypatch):
+        ui, scheduler_os, tmp_path, monkeypatch):
     source, target = make_folders(tmp_path)
     fill_add_dialog(monkeypatch, "Smoke", source, target, schedule_index=0)
 
@@ -182,16 +185,17 @@ def test_adding_a_job_and_running_it_ends_with_a_verified_version_and_an_ok_row(
     # A manual job never reaches the scheduler beyond "make sure no task exists":
     # the stub saw that (so it really was in the path), and nothing else.
     calls = [args for _kind, args in ui.scheduler_calls]
-    if sys.platform == "win32":
+    if scheduler_os == "win32":
         assert calls and all(c[:3] == ["schtasks", "/delete", "/tn"] for c in calls), calls
-    elif sys.platform == "darwin":
+    elif scheduler_os == "darwin":
         assert calls and all(c[0] == "bootout" for c in calls), calls
     else:
         assert calls == []
 
 
+@pytest.mark.parametrize("scheduler_os", ["win32", "darwin", "linux"], indirect=True)
 def test_a_scheduled_job_reaches_only_the_stubbed_scheduler_under_its_own_name(
-        ui, tmp_path, monkeypatch):
+        ui, scheduler_os, tmp_path, monkeypatch):
     source, target = make_folders(tmp_path)
     fill_add_dialog(monkeypatch, "Nightly", source, target, schedule_index=1)
 
@@ -202,7 +206,7 @@ def test_a_scheduled_job_reaches_only_the_stubbed_scheduler_under_its_own_name(
         yield ui.until(lambda: len(tab.jobs) == 1 and tab.backup_thread is None,
                        "the saved job's row and its pre-check")
         job_id = tab.jobs[0]["id"]
-        if sys.platform == "win32":
+        if scheduler_os == "win32":
             all_created = [a for _k, a in ui.scheduler_calls if a[:2] == ["schtasks", "/create"]]
             # Card 2YDbtx5z: the job's own task, and the one sign-in catch-up task the
             # first scheduled job brings with it (tests/test_ui_catchup.py has the rest).
@@ -216,10 +220,21 @@ def test_a_scheduled_job_reaches_only_the_stubbed_scheduler_under_its_own_name(
             assert not os.path.exists(created[0][3])
             assert ("Registered with Windows Task Scheduler. It also runs if the computer "
                     "was off at the time, and it keeps running on battery.") in tab.backup_status.text()
-        elif sys.platform == "darwin":
-            booted = [a for _k, a in ui.scheduler_calls if a[0] == "bootstrap"]
-            assert len(booted) == 2 and scheduler.launchd_label(job_id) in booted[0][2]
-            assert scheduler.LAUNCHD_CATCHUP_LABEL in booted[1][2]       # card 2YDbtx5z
+        elif scheduler_os == "darwin":
+            own, catchup = scheduler.launchd_label(job_id), scheduler.LAUNCHD_CATCHUP_LABEL
+            assert {kind for kind, _ in ui.scheduler_calls} == {"launchctl"}
+            # The whole launchd conversation, in order: the app's start (no job yet)
+            # removes any old catch-up; the save replaces the job's agent, then the
+            # catch-up's (card 2YDbtx5z), each as bootout then bootstrap.
+            assert [(a[0], os.path.basename(a[2])) for _k, a in ui.scheduler_calls] == [
+                ("bootout", catchup),
+                ("bootout", own), ("bootstrap", own + ".plist"),
+                ("bootout", catchup), ("bootstrap", catchup + ".plist")]
+            for _kind, args in ui.scheduler_calls:
+                if args[0] == "bootstrap":
+                    check_inside(args[2], tempfile.gettempdir(), "a launchd plist")
+                    assert os.path.isfile(args[2])
+            assert "Registered with launchd." in tab.backup_status.text()
         else:
             assert ui.scheduler_calls == []          # no scheduler on this platform
     ui.run(scenario)
@@ -346,7 +361,6 @@ def test_a_task_for_a_job_the_test_did_not_create_is_refused_and_fails_the_test(
 
 
 def test_the_fixture_puts_the_app_state_and_the_scheduler_where_it_says(ui):
-    import tempfile
     from utils import fs_utils, jobs_store
     assert scheduler._run == ui.fake_run and scheduler._launchctl == ui.fake_launchctl
     check_inside(fs_utils.app_dir(), tempfile.gettempdir(), "app_dir()")
