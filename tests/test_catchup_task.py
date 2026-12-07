@@ -332,6 +332,23 @@ def mac(monkeypatch, tmp_path):
     return types.SimpleNamespace(path=path, calls=calls)
 
 
+def test_a_forced_macos_branch_writes_its_plists_away_from_the_real_home(monkeypatch):
+    """conftest's guard, on every OS: nothing but the platform and launchctl is
+    stubbed here, which is how plist files once reached the real home on Windows."""
+    monkeypatch.setattr(scheduler, "sys", types.SimpleNamespace(platform="darwin",
+                                                                 executable=sys.executable))
+    monkeypatch.setattr(scheduler, "_launchctl", lambda args: (True, ""))
+    paths = [scheduler.launchd_plist_path(DAILY["id"]), scheduler.launchd_catchup_plist_path()]
+    real_library = os.path.normcase(os.path.join(os.path.expanduser("~"), "Library") + os.sep)
+    for path in paths:        # checked BEFORE anything is written
+        assert not os.path.normcase(path).startswith(real_library), path
+    assert scheduler.register_task(DAILY)[0] and scheduler.register_catchup_task()[0]
+    assert all(os.path.isfile(path) for path in paths)
+    scheduler.unregister_task(DAILY["id"])
+    scheduler.unregister_catchup_task()
+    assert not any(os.path.exists(path) for path in paths)
+
+
 def test_the_launchd_catch_up_plist_runs_at_load_with_the_same_command_plus_catch_up():
     plist = plistlib.loads(scheduler.launchd_catchup_plist().encode("utf-8"))
     assert plist["Label"] == "com.techcabana.safekeep.catchup"

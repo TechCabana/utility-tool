@@ -18,8 +18,9 @@ import pytest
 # is APPDATA; on macOS and Linux `app_dir()` is built from the home folder
 # (`~/Library/Application Support/Safekeep`, `~/.config/Safekeep`), which APPDATA
 # does not move, so HOME (and XDG_CONFIG_HOME, which Qt reads on Linux) go to the
-# same throwaway folder. The launchd plist path (`~/Library/LaunchAgents`) is
-# under HOME too, so a test that registers a task cannot reach the real one.
+# same throwaway folder. Windows reads `~` from USERPROFILE, which stays as it is
+# (the UI harness and others need the real one to prove it was not touched), so the
+# launchd plist paths are redirected on their own below.
 _SESSION_APPDATA = tempfile.mkdtemp(prefix="safekeep-tests-")
 os.environ["APPDATA"] = _SESSION_APPDATA
 if os.name != "nt":
@@ -55,9 +56,32 @@ assert _inside(_resolved, _SESSION_APPDATA), (
 if os.name != "nt":
     assert _inside(os.path.expanduser("~"), _SESSION_APPDATA), os.path.expanduser("~")
 
-from utils import copying, jobs_store, restore_test, runlog  # noqa: E402
+from utils import copying, jobs_store, restore_test, runlog, scheduler  # noqa: E402
 
 assert _inside(jobs_store.JOBS_FILE, _SESSION_APPDATA), jobs_store.JOBS_FILE
+
+# The macOS branch of the scheduler writes its plist BEFORE it calls launchctl, so
+# the process guard further down cannot stop a file landing in the real
+# `~/Library/LaunchAgents` (it happened on Windows, from a harness that forced the
+# branch). Any plist path under the real `~/Library` goes to the session's throwaway
+# folder instead; a test that points `expanduser` at its own folder is left alone.
+# Replaced once, on the module, so a test's `monkeypatch.undo()` cannot remove it.
+_REAL_LIBRARY = os.path.join(os.path.expanduser("~"), "Library")
+_LAUNCH_AGENTS = os.path.join(_SESSION_APPDATA, "LaunchAgents")
+
+
+def _away_from_the_real_home(real_path_function):
+    """`real_path_function`, with a result under the real `~/Library` redirected."""
+    def redirected(*args, **kwargs):
+        path = real_path_function(*args, **kwargs)
+        if _inside(path, _REAL_LIBRARY):
+            return os.path.join(_LAUNCH_AGENTS, os.path.basename(path))
+        return path
+    return redirected
+
+
+for _name in ("launchd_plist_path", "launchd_catchup_plist_path"):
+    setattr(scheduler, _name, _away_from_the_real_home(getattr(scheduler, _name)))
 
 
 @pytest.fixture(autouse=True)
