@@ -117,8 +117,16 @@ TOAST_SCRIPT = _BUILD + _SHOW
 # Text: one line, no control characters, no absolute path
 # ---------------------------------------------------------------------------
 
-# An absolute path in a sentence: a drive path, a UNC path or a POSIX one.
-_PATH = re.compile(r"""(?:[A-Za-z]:[\\/]|\\\\[^\s\\/]+[\\/]|(?<![\w.:/])/+(?=[^\s/]))[^\s"'<>|]*""")
+# An absolute path in a sentence: a drive path, a UNC path or a POSIX one. A
+# folder name may hold spaces ("C:\Users\Jane Doe\...", "/Users/Jane Doe/..."), so
+# every segment FOLLOWED by a separator may contain them; only the last segment
+# stops at whitespace (review gate, batch 8: a profile folder with a space used to
+# end the match there and put the rest of the tree, user name included, in the
+# toast). An inner segment never holds ':' or ',' so the match cannot run on into
+# the next drive path or a list. Windows inner separators are backslashes only.
+_PATH = re.compile(
+    r"""(?:(?:[A-Za-z]:[\\/]|\\\\[^\s\\/]+[\\/])(?:[^\\\n"'<>|:,]*\\)*[^\s\\/"'<>|]*"""
+    r"""|(?<![\w.:/])/+(?=[^\s/])(?:[^/\n"'<>|:,]*/)*[^\s/"'<>|]*)""")
 _TAIL_PUNCTUATION = ".,;:!?)]"
 
 

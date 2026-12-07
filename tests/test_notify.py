@@ -546,6 +546,21 @@ def test_absolute_paths_in_a_reason_are_reduced_to_their_last_name():
     assert notify.scrub_paths("one/two and 5/10 and a.b/c") == "one/two and 5/10 and a.b/c"
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("Source folder not found: C:\\Users\\Jane Doe\\AppData\\Local\\Temp\\x y\\src. The last good",
+     "Source folder not found: src. The last good"),
+    ("Cannot read \\\\nas\\Family Photos\\2024\\a.jpg, skipped", "Cannot read a.jpg, skipped"),
+    ("/Users/Jane Doe/Documents/report.pdf could not be read", "report.pdf could not be read"),
+    ("C:\\One Two\\a.txt and D:\\Three Four\\b.txt", "a.txt and b.txt"),
+])
+def test_a_path_with_spaces_in_its_folders_is_reduced_to_its_last_name(text, expected):
+    """Review gate, batch 8: the match used to stop at the first space, so a profile
+    folder like "Jane Doe" put the rest of the tree (and the user's name) in the toast."""
+    cleaned = notify.scrub_paths(text)
+    assert cleaned == expected
+    assert "Jane" not in cleaned and "Doe" not in cleaned and "Photos" not in cleaned
+
+
 def test_a_failure_reason_with_a_path_reaches_the_toast_without_it(toasts):
     job = make_job("Pathy", last_result="failed: Cannot write D:\\Backups\\Pathy\\x.bin. Nothing pruned.",
                    last_cause="target_write_failed")
