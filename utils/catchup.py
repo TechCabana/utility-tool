@@ -2,8 +2,10 @@
 """The sign-in catch-up (card 2YDbtx5z): run every scheduled backup that is late.
 
 Qt-free and side-effect-light. A PC that was off at 20:00 never fires that
-night's calendar task, and `StartWhenAvailable` only covers a PC that was
-asleep. So one per-user task (`scheduler.sync_catchup_task`) runs
+night's calendar task. `StartWhenAvailable` is Windows' own rule for a missed
+start (unverified here across a full power-off), and it cannot help a task that
+was never registered or never fired; the catch-up does not depend on it. So one
+per-user task (`scheduler.sync_catchup_task`) runs
 `main.py --catch-up` shortly after sign-in; this module decides WHICH jobs it
 runs and what happens around each one. The run itself is the scheduled
 `--run-backup-job` path (`main._run_headless_job`), passed in as `run_one`, so a

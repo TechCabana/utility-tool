@@ -141,8 +141,10 @@ upgrading from UtilityTool re-registers every scheduled job as described above. 
 unchanged: launchd already runs a missed calendar start when the Mac wakes (unverified on a
 Mac, like the rest of the launchd path).
 
-**Catching up at sign-in.** `StartWhenAvailable` covers a PC that was asleep; it does not cover
-one that was switched off, or a job whose calendar task never fired. So Safekeep also registers
+**Catching up at sign-in.** `StartWhenAvailable` is Windows' own rule for a missed start (the
+table above; how it behaves across a full power-off has not been checked here), and it cannot
+help a job whose task was never registered or never fired. So Safekeep does not rely on it alone
+and also registers
 ONE per-user task, `Safekeep_CatchUp`, that runs `main.py --catch-up` two minutes after you
 sign in (the delay is the task's own, so a catch-up does not compete with the desktop starting).
 It has the same principal and settings as a job's task (your account, least privilege, no stored
@@ -628,7 +630,7 @@ utility-tool/
 │   ├── locks.py            cross-process lock files: one run per job, one writer of the jobs file
 │   └── migrate.py          one-time copy of data, tasks and settings from the UtilityTool name
 └── tests/                 pytest suite over utils/ and styles/ (Qt-free layer only, see Testing)
-    ├── conftest.py         keeps every test's jobs file, locks and run logs out of the real app-data folder (APPDATA on Windows, HOME and XDG_CONFIG_HOME elsewhere, asserted at session start); switches the automatic test restore off except in test_restore_test.py; switches desktop notifications off for the whole session (`SAFEKEEP_NO_NOTIFY`, inherited by child processes) and makes the one place that would launch PowerShell fail any test that reaches it; clears read-only marks under the temp folder when the session ends
+    ├── conftest.py         keeps every test's jobs file, locks and run logs out of the real app-data folder (APPDATA on Windows, HOME and XDG_CONFIG_HOME elsewhere, asserted at session start); switches the automatic test restore off except in test_restore_test.py; switches desktop notifications off for the whole session (`SAFEKEEP_NO_NOTIFY`, inherited by child processes) and makes the one place that would launch PowerShell fail any test that reaches it; fails any test that reaches the real `schtasks` or `launchctl` (the scheduler's one process call is a guard); clears read-only marks under the temp folder when the session ends
     ├── helpers.py          clears or reads the read-only mark on files inside finished versions; the app-data folder a headless child process uses
     ├── test_backup_utils.py
     ├── test_activity.py
