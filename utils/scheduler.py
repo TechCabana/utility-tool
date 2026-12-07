@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 
@@ -209,8 +209,10 @@ def task_xml(job: Dict, now: Optional[datetime] = None) -> Optional[str]:
     works") needs all three reversed. Built here, without touching the
     scheduler, so the definition is testable on every OS.
 
-    `now` fixes the date the schedule starts from (today, as `/create` used);
-    only the time of day matters to when the task runs.
+    `now` is the moment of registering (default: the clock). The schedule starts
+    at the first time the job is due AFTER it: a start boundary already in the past,
+    with StartWhenAvailable on, could be treated as a missed start and run the
+    backup the moment the job is saved. Which day and time it runs is unchanged.
     """
     schedule = job.get("schedule", "manual")
     if schedule not in ("daily", "weekly"):
@@ -219,7 +221,15 @@ def task_xml(job: Dict, now: Optional[datetime] = None) -> Optional[str]:
     found = _TIME_OF_DAY.match(at)
     if not found:
         raise ValueError(f'"{at}" is not a time of day; use HH:MM, for example {DEFAULT_TIME}.')
-    start = f"{(now or datetime.now()).date().isoformat()}T{int(found.group(1)):02d}:{found.group(2)}:00"
+    now = now or datetime.now()
+    first = now.replace(hour=int(found.group(1)), minute=int(found.group(2)),
+                        second=0, microsecond=0)
+    interval = timedelta(days=1)
+    if schedule == "weekly":
+        interval = timedelta(weeks=1)
+        first += timedelta(days=-first.weekday() % 7)   # WINDOWS_WEEKLY_DAY: Monday is 0
+    if first <= now:
+        first += interval
 
     task = ET.Element("Task", {"version": TASK_XML_VERSION, "xmlns": TASK_XML_NS})
     add = _add
@@ -230,7 +240,7 @@ def task_xml(job: Dict, now: Optional[datetime] = None) -> Optional[str]:
     add(add(task, "RegistrationInfo"), "Description", f"Safekeep backup: {name}")
 
     trigger = add(add(task, "Triggers"), "CalendarTrigger")
-    add(trigger, "StartBoundary", start)   # local time: no zone suffix
+    add(trigger, "StartBoundary", first.isoformat())   # local time: no zone suffix
     add(trigger, "Enabled", "true")
     if schedule == "weekly":
         week = add(trigger, "ScheduleByWeek")

@@ -15,7 +15,7 @@ import sys
 import tempfile
 import types
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -89,8 +89,9 @@ def test_the_definition_is_a_version_1_2_task_in_the_task_namespace():
 # --- triggers ------------------------------------------------------------------------
 
 @pytest.mark.parametrize("at, expected", [
-    ("00:00", "2026-12-05T00:00:00"), ("23:59", "2026-12-05T23:59:00"),
-    ("07:30", "2026-12-05T07:30:00"), ("7:05", "2026-12-05T07:05:00"),
+    # NOW is 09:15: an earlier time of day starts tomorrow, a later one today
+    ("00:00", "2026-12-06T00:00:00"), ("23:59", "2026-12-05T23:59:00"),
+    ("07:30", "2026-12-06T07:30:00"), ("7:05", "2026-12-06T07:05:00"),
     ("20:00", "2026-12-05T20:00:00"),
 ])
 def test_a_daily_trigger_runs_every_day_at_the_jobs_time(at, expected):
@@ -137,6 +138,59 @@ def test_a_job_without_a_daily_or_weekly_schedule_has_no_definition(schedule):
 def test_a_time_that_is_not_hh_mm_is_refused_not_guessed(at):
     with pytest.raises(ValueError, match="HH:MM"):
         scheduler.task_xml(job("daily", at))
+
+
+# --- the first start is always in the future ------------------------------------------------
+# A boundary earlier than "now" plus StartWhenAvailable could read as a missed start
+# and run the backup the moment the job is saved. 2026-12-07 is a Monday.
+
+BOUNDARIES = [
+    # schedule, now, at, first start
+    ("daily", "2026-12-07T08:00:00", "09:00", "2026-12-07T09:00:00"),    # still ahead: today
+    ("daily", "2026-12-07T08:59:59", "09:00", "2026-12-07T09:00:00"),
+    ("daily", "2026-12-07T09:00:00", "09:00", "2026-12-08T09:00:00"),    # equal counts as passed
+    ("daily", "2026-12-07T09:00:30", "09:00", "2026-12-08T09:00:00"),
+    ("daily", "2026-12-07T10:00:00", "09:00", "2026-12-08T09:00:00"),    # passed: tomorrow
+    ("daily", "2026-12-07T00:00:00", "00:00", "2026-12-08T00:00:00"),
+    ("daily", "2026-12-07T23:59:00", "00:00", "2026-12-08T00:00:00"),
+    ("daily", "2026-12-07T23:58:00", "23:59", "2026-12-07T23:59:00"),
+    ("daily", "2026-12-07T23:59:00", "23:59", "2026-12-08T23:59:00"),
+    ("daily", "2026-11-30T21:00:00", "20:00", "2026-12-01T20:00:00"),    # month rollover
+    ("daily", "2026-12-31T21:00:00", "20:00", "2027-01-01T20:00:00"),    # year rollover
+    # weekly, every weekday, with the time still ahead: only Monday itself is today
+    ("weekly", "2026-12-07T12:00:00", "20:00", "2026-12-07T20:00:00"),   # Mon
+    ("weekly", "2026-12-08T12:00:00", "20:00", "2026-12-14T20:00:00"),   # Tue
+    ("weekly", "2026-12-09T12:00:00", "20:00", "2026-12-14T20:00:00"),
+    ("weekly", "2026-12-10T12:00:00", "20:00", "2026-12-14T20:00:00"),
+    ("weekly", "2026-12-11T12:00:00", "20:00", "2026-12-14T20:00:00"),
+    ("weekly", "2026-12-12T12:00:00", "20:00", "2026-12-14T20:00:00"),
+    ("weekly", "2026-12-13T12:00:00", "20:00", "2026-12-14T20:00:00"),   # Sun
+    # weekly, every weekday, with the time already passed that day
+    ("weekly", "2026-12-07T12:00:00", "08:00", "2026-12-14T08:00:00"),
+    ("weekly", "2026-12-08T12:00:00", "08:00", "2026-12-14T08:00:00"),
+    ("weekly", "2026-12-09T12:00:00", "08:00", "2026-12-14T08:00:00"),
+    ("weekly", "2026-12-10T12:00:00", "08:00", "2026-12-14T08:00:00"),
+    ("weekly", "2026-12-11T12:00:00", "08:00", "2026-12-14T08:00:00"),
+    ("weekly", "2026-12-12T12:00:00", "08:00", "2026-12-14T08:00:00"),
+    ("weekly", "2026-12-13T12:00:00", "08:00", "2026-12-14T08:00:00"),
+    ("weekly", "2026-12-07T20:00:00", "20:00", "2026-12-14T20:00:00"),   # Mon, equal
+    ("weekly", "2026-12-06T23:59:00", "00:00", "2026-12-07T00:00:00"),
+    ("weekly", "2026-12-07T00:00:00", "00:00", "2026-12-14T00:00:00"),
+    ("weekly", "2026-12-07T23:58:00", "23:59", "2026-12-07T23:59:00"),
+    ("weekly", "2026-09-29T12:00:00", "20:00", "2026-10-05T20:00:00"),   # month rollover
+    ("weekly", "2026-12-29T12:00:00", "20:00", "2027-01-04T20:00:00"),   # year rollover
+]
+
+
+@pytest.mark.parametrize("schedule, now, at, expected", BOUNDARIES)
+def test_the_first_start_is_the_next_future_time(schedule, now, at, expected):
+    now = datetime.fromisoformat(now)
+    start = parse(scheduler.task_xml(job(schedule, at), now=now)).find(
+        f"{NS}Triggers/{NS}CalendarTrigger/{NS}StartBoundary").text
+    assert start == expected
+    start = datetime.fromisoformat(start)
+    assert timedelta(0) < start - now <= timedelta(days=7 if schedule == "weekly" else 1)
+    assert schedule == "daily" or start.strftime("%A") == scheduler.WINDOWS_WEEKLY_DAY
 
 
 # --- who it runs as, and what it runs ----------------------------------------------------
@@ -251,7 +305,7 @@ GOLDEN_DAILY = r"""<?xml version="1.0" encoding="UTF-16"?>
   </RegistrationInfo>
   <Triggers>
     <CalendarTrigger>
-      <StartBoundary>2026-12-05T07:30:00</StartBoundary>
+      <StartBoundary>2026-12-06T07:30:00</StartBoundary>
       <Enabled>true</Enabled>
       <ScheduleByDay>
         <DaysInterval>1</DaysInterval>
@@ -267,7 +321,7 @@ GOLDEN_WEEKLY = r"""<?xml version="1.0" encoding="UTF-16"?>
   </RegistrationInfo>
   <Triggers>
     <CalendarTrigger>
-      <StartBoundary>2026-12-05T23:59:00</StartBoundary>
+      <StartBoundary>2026-12-07T23:59:00</StartBoundary>
       <Enabled>true</Enabled>
       <ScheduleByWeek>
         <WeeksInterval>1</WeeksInterval>
