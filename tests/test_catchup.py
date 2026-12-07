@@ -105,8 +105,11 @@ def test_a_scheduled_job_that_never_succeeded_and_failed_is_left_to_its_calendar
 
 
 def test_a_job_that_is_running_now_is_not_selected_but_the_same_job_idle_is(monkeypatch):
-    marker = {"since": "2026-12-05T11:00:00", "pid": os.getpid(), "start_time": None,
-              "stamp": None, "token": "t"}
+    # `since` from the REAL clock, as test_status's twin does: an owner with no
+    # recorded start time is judged by the marker's age against the real now, so a
+    # fixed date passed on the day it was written and failed 24 h later.
+    marker = {"since": datetime.now().isoformat(timespec="seconds"), "pid": os.getpid(),
+              "start_time": None, "stamp": None, "token": "t"}
     running = dict_job(running=marker)
     assert status.job_status(running, NOW).state == "running"
     assert catchup.select_catchup_jobs([running], NOW) == []
