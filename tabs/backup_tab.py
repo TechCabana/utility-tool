@@ -456,14 +456,10 @@ class PrecheckDialog(QtWidgets.QDialog):
 # v4 rule 3 was raised about.
 #
 # The minimum widths are what stop a long path from crushing the other columns
-# to a single elided character. The page's QScrollArea keeps its horizontal
-# scrollbar policy at the Qt default (as-needed) rather than switching it off
-# outright, because at the app's documented minimum
-# window (940x620) this table's real minimum still runs a few px past the
-# viewport even with four columns and tightened row spacing (measured
-# 2026-09-12: ~8px). Closing that outright means shrinking a column below
-# this table, or the shared Card/IconButton padding used everywhere in the
-# app; both are real tradeoffs an owner should make, not a layout tweak.
+# to a single elided character. The page's horizontal scrollbar is switched off
+# (see `_build_backup`), so these plus the row's spacing and its three buttons
+# must fit the viewport of the app's 940x620 minimum window: anything wider is
+# cut off, not scrolled to. tests/test_ui_jobs_width.py holds that.
 #
 # Four columns, not six. Source and Target used to be columns of their own,
 # and their minimum widths plus three text buttons summed wider than the app's
@@ -472,14 +468,15 @@ class PrecheckDialog(QtWidgets.QDialog):
 # paths now sit on a second line inside the Job cell, where they have the full
 # row width to elide into, and the row's three actions are icon buttons.
 #
-# Five columns (card yKqZkEXM): "Protection" is the one status chip from
-# `utils/status.py` (Protected, Overdue, Failed, Not verified, Never run, Waiting
-# for drive), with its reason on hover; "Status" beside it is still what the LAST
+# The one protection chip from `utils/status.py` (card yKqZkEXM: Protected,
+# Overdue, Failed, Not verified, Never run, Waiting for drive; its reason on
+# hover) sits in the Job cell, under the name. It had a column of its own, which
+# made the table wider than the minimum window. "Status" is still what the LAST
 # RUN did and its notes ("OK, 1 skipped", "Cancelled"). The two answer different
-# questions: "is my data protected?" and "what happened last time?".
+# questions: "is my data protected?" and "what happened last time?". Status's
+# 80 px is its longest word ("Interrupted:"), which a narrower floor clips.
 JOB_COLUMNS = (
-    ("Job", 5, 160), ("Schedule", 3, 88), ("Protection", 3, 84), ("Status", 2, 62),
-    ("Last run", 3, 88),
+    ("Job", 5, 160), ("Schedule", 3, 88), ("Status", 2, 80), ("Last run", 3, 88),
 )
 
 # Protection severity (`status.Status.severity`) -> the existing label styles. No
@@ -537,7 +534,7 @@ def _tail(path: str, segments: int = 2) -> str:
 
 
 class JobRow(QtWidgets.QWidget):
-    """One configured backup job: the six columns plus its three actions.
+    """One configured backup job: its columns plus its three actions.
 
     Source and Target elide rather than wrap -- see `ElidedLabel` for why a
     wrapped path breaks this particular layout and no other in the app.
@@ -581,22 +578,18 @@ class JobRow(QtWidgets.QWidget):
         h.setSpacing(4)
 
         status, style = self._status(job)
-        chip = self._protection_chip(job, protection)
         cells = [
-            (self._identity(job), None),
+            (self._identity(job, self._protection_chip(job, protection)), None),
             (self._hint(backup_utils.schedule_label(job)), None),
-            (chip, None),
             (self._hint(status), style),
             (self._data(self._last_run(job)), None),
         ]
-        status_cell = cells[3][0]
+        status_cell = cells[2][0]
         for (widget, style_name), (_, stretch, minimum) in zip(cells, JOB_COLUMNS):
             if style_name:
                 widget.setObjectName(style_name)
             widget.setMinimumWidth(minimum)
             h.addWidget(widget, stretch)
-            if widget is chip:
-                continue    # its tooltip is the protection reason, set in `_protection_chip`
             # Cancelled is neutral (`Hint`), so it is picked out by its cell and
             # its text, not by its style as the warning and error states are.
             detail = (self._warning_detail(job)
@@ -672,8 +665,9 @@ class JobRow(QtWidgets.QWidget):
         label.setObjectName("DataMuted")
         return label
 
-    def _identity(self, job: dict) -> QtWidgets.QWidget:
-        """The Job cell: the name, and under it where it reads and writes.
+    def _identity(self, job: dict, chip: QtWidgets.QLabel) -> QtWidgets.QWidget:
+        """The Job cell: the name, the protection chip, and where it reads and
+        writes.
 
         Source and Target keep their own labels rather than being joined into
         one arrow string -- DESIGN.md v4 rule 4 records the owner asking for
@@ -685,12 +679,16 @@ class JobRow(QtWidgets.QWidget):
         column = QtWidgets.QVBoxLayout(host)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(2)
+        # Packed in the middle of a tall row (a long status), so the chip stays
+        # visibly attached to the name it belongs to.
+        column.setAlignment(Qt.AlignVCenter)
 
         # Elided, not wrapped: a job name is user-supplied, so it can be one
         # long unbroken string and blow the column out exactly as a path does.
         name = ElidedLabel(job.get("name", "(unnamed)"))
         name.setToolTip(job.get("name", ""))
         column.addWidget(name)
+        column.addWidget(chip)
 
         for caption, value in (("From", job.get("source", "")), ("To", job.get("target", ""))):
             line = QtWidgets.QWidget()
@@ -712,7 +710,7 @@ class JobRow(QtWidgets.QWidget):
         return label
 
     def _protection_chip(self, job: dict, protection) -> QtWidgets.QLabel:
-        """The Protection cell: the one status word, coloured by its severity,
+        """The protection chip: the one status word, coloured by its severity,
         with the plain-language reason as its tooltip and accessible description
         (so a screen reader says the same thing the pointer shows). Tagged with
         the `chip` property so it can be told from the last-run Status cell, which
@@ -1059,7 +1057,7 @@ class BackupTab(QtWidgets.QWidget):
             app.aboutToQuit.connect(self.shutdown)
 
     def now(self) -> datetime:
-        """The moment the Protection column is judged at (aware UTC). A seam: a
+        """The moment the protection chips are judged at (aware UTC). A seam: a
         test replaces it to pin "ten days later" without touching the clock."""
         return datetime.now(timezone.utc)
 
@@ -1067,7 +1065,7 @@ class BackupTab(QtWidgets.QWidget):
         """The version list the changes worker last read for `job_id`, or [] when
         it has not read one yet. Never touches the disk: the banner calls this on
         the UI thread, and `[]` makes `status.job_status` judge from the job's own
-        record, as the Protection column does before the worker has reported."""
+        record, as the protection chips do before the worker has reported."""
         return self._versions.get(job_id, [])
 
     def showEvent(self, event):
@@ -1839,7 +1837,7 @@ class BackupTab(QtWidgets.QWidget):
                     break
                 progress(index, len(jobs))
                 measured[job["id"]] = backup_utils.changes_since(job, None, abort)
-                # The Protection column's version data, read here with the rest of
+                # The protection chips' version data, read here with the rest of
                 # the disk work (one tail read per version).
                 try:
                     read[job["id"]] = backup_utils.ordered_summaries(job)

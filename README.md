@@ -376,11 +376,11 @@ verified one. A close that comes
 after the copy was checked and kept, while older versions are being removed, waits for that
 step to finish and records the backup as made.
 
-**One protection status per backup.** The Backup page's **Protection** column answers "is my
-data protected right now?" with one word and, on hover, one plain sentence saying why; the
-**Status** column beside it still says what the last run did ("OK, 1 skipped", "Cancelled").
+**One protection status per backup.** On the Backup page, the coloured word under each job's
+name answers "is my data protected right now?", with one plain sentence on hover saying why; the
+**Status** column still says what the last run did ("OK, 1 skipped", "Cancelled").
 They can differ, which is the point: a daily job that last ran ten days ago reads
-"Status: OK" and "Protection: Overdue". The words come from one function
+"OK" under Status and "Overdue" under its name. The words come from one function
 (`utils/status.py`, `job_status`), which the other screens are meant to read too.
 
 | Protection | Meaning |
@@ -566,7 +566,7 @@ One JSON file (`backup_jobs.json`) holding a list of jobs, in the shape
 | `target_volume` | string | The target drive's volume id, recorded on save or first run; a run onto a different drive is refused |
 | `verify` | string | `full` (default: re-read every copied file), `quick` (all sizes, a sample of hashes) or `off`; a missing or unknown value runs as `full` |
 | `last_result` | string | The last run's real outcome: `ok`, `ok_skipped`, `ok_changed`, `ok_links` or `ok_pruning_held` (all successes; a run that left several things behind stores the highest-ranked one: pruning held, then skipped, changed, shortcuts), `cancelled` (a run the person stopped, by closing the app mid-run or through the abort the Backup tab's worker raises: not a success and not a failure, and it writes no version; a job saved by an older build holds `failed: Backup cancelled` for the same thing and is displayed as Cancelled without its file being rewritten), `failed: <message>`, or `interrupted: started <time> and never finished` (a run that began and was killed or crashed before it recorded a result; `last_run` is then when it began). The word is the headline; `last_skipped`, `last_changed`, `last_links` and `last_pruning_held` below carry every count and name. Jobs saved by older builds hold a plain `ok` beside those fields and display the same |
-| `last_cause` | string | Why the last run failed, as the engine's own code (`no_space`, `target_unavailable`, `path_too_long`, `file_too_large`, `no_permission`, `target_write_failed`, `source_unavailable`, `source_incomplete`); `""` after an ok or a cancelled run, and for a failure that had no code. Only a failed run stores one; saving the job form never touches it. `target_unavailable` (the backup drive was not connected) is what makes the Protection column read "Waiting for drive". A job from an older build has no such field: a stored message that is exactly the engine's own "drive not connected" sentence is read the same way, and nothing else is guessed |
+| `last_cause` | string | Why the last run failed, as the engine's own code (`no_space`, `target_unavailable`, `path_too_long`, `file_too_large`, `no_permission`, `target_write_failed`, `source_unavailable`, `source_incomplete`); `""` after an ok or a cancelled run, and for a failure that had no code. Only a failed run stores one; saving the job form never touches it. `target_unavailable` (the backup drive was not connected) is what makes the job's protection status read "Waiting for drive". A job from an older build has no such field: a stored message that is exactly the engine's own "drive not connected" sentence is read the same way, and nothing else is guessed |
 | `running` | object | Present only while a run is under way, or after one died: `{since, pid, start_time, stamp, token}`, written just before copying and removed when the run records its outcome. A marker whose process is gone is shown as "Interrupted" and recorded as `interrupted` in `last_result` and the run log. Do not edit it by hand |
 | `last_skipped`, `last_skipped_sample` | int, list | Files the last run could not read, and up to five of their names; 0 and empty after a clean, a failed or a cancelled run |
 | `last_changed`, `last_changed_sample` | int, list | Files the last run kept although they were still changing while they were copied (marked `"changed": true` in the checksum list), and up to five of their paths from the source root; 0 and empty after a clean, a failed or a cancelled run |
@@ -654,7 +654,8 @@ utility-tool/
     ├── test_migrate.py
     ├── test_precheck.py
     ├── test_preflight.py
-    ├── test_protection_column.py   the Backup page's Protection column: chip, style, reason on hover, re-judged at the tab's clock
+    ├── test_protection_column.py   the Backup page's protection chip: placement, style, reason on hover, re-judged at the tab's clock
+    ├── test_ui_jobs_width.py       the jobs table fits the 940x620 minimum window, both themes
     ├── test_read_only_versions.py
     ├── test_release_hold.py
     ├── test_restore_candidates.py

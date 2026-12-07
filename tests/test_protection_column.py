@@ -1,10 +1,12 @@
 # tests/test_protection_column.py
 # Card yKqZkEXM, the screen half: the Backup page shows ONE protection status and
-# its reason for every job, in a "Protection" column beside the unchanged "Status"
-# (what the last run did). The words and rules are tested in test_status.py; this
-# file checks they reach the widget: the chip text, its existing style name, the
-# reason as tooltip AND accessible description, that the Status cell next to it is
-# untouched, and that a rebuild re-judges against the tab's own clock.
+# its reason for every job, as a chip under the job's name, apart from the unchanged
+# "Status" (what the last run did). It is not a column of its own: that made the table
+# wider than the minimum window (tests/test_ui_jobs_width.py). The words and rules are
+# tested in test_status.py; this file checks they reach the widget: the chip's place,
+# its text, its existing style name, the reason as tooltip AND accessible description,
+# that the Status cell is untouched, and that a rebuild re-judges against the tab's
+# own clock.
 #
 # Offscreen Qt, the tab's own `refresh_backup` (no worker thread is started), a
 # jobs file in a temp folder, and the tab's `now()` pinned to a fixed moment.
@@ -86,10 +88,17 @@ def chip_and_status(row):
     return chips[0], cells[0]
 
 
-def test_the_header_has_a_protection_column_next_to_status():
+def test_the_chip_sits_under_the_job_name_and_is_not_a_column(qt_app):
     from tabs import backup_tab
     names = [column[0] for column in backup_tab.JOB_COLUMNS]
-    assert names == ["Job", "Schedule", "Protection", "Status", "Last run"]
+    assert names == ["Job", "Schedule", "Status", "Last run"]
+    job = saved_job("Where", 2 * H)
+    chip, cell = chip_and_status(row_of(tab_with(qt_app, job), job))
+    job_cell = chip.parentWidget().layout()
+    assert job_cell.itemAt(0).widget().full_text() == "Where"      # the name ...
+    assert job_cell.indexOf(chip) == 1                             # ... then the chip
+    assert cell.parentWidget() is not chip.parentWidget()
+    assert chip.accessibleName() == "Where: Protected"
 
 
 def test_a_protected_job_shows_a_green_chip_with_its_reason_on_hover(qt_app):
