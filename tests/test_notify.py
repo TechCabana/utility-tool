@@ -163,6 +163,71 @@ def test_a_real_failed_run_notifies_and_the_real_good_run_after_it_does_not(tmp_
     assert len(toasts) == 1                                             # still just the first one
 
 
+def test_one_job_through_status_notify_banner_and_catch_up_with_the_real_engine(
+        tmp_path, cli, toasts, monkeypatch):
+    """Review gate, batch 8: cards 64, 65 and 66 read one status; follow ONE daily job
+    through real scheduled runs and check every reader agrees at each step."""
+    from utils import attention, preflight
+    if os.name != "nt":
+        # A POSIX root always exists, so an unplugged drive cannot be told apart by
+        # its path there; stand in for one (both modules that ask are pointed at it).
+        real = preflight.nearest_existing_ancestor
+        fake = lambda path: None if str(path).startswith("/nonexistent-gate8") else real(path)
+        monkeypatch.setattr(preflight, "nearest_existing_ancestor", fake)
+        monkeypatch.setattr(catchup, "nearest_existing_ancestor", fake)
+    source, target = tmp_path / "src", tmp_path / "dst"
+    source.mkdir()
+    target.mkdir()
+    (source / "a.txt").write_text("alpha", encoding="utf-8")
+    job = backup_utils.new_job("Docs", str(source), str(target), schedule="daily")
+    job["last_precheck"] = {"problems": 0}
+    backup_utils.save_job(job)
+
+    def readers(now):
+        """(state, banner labels, catch-up picks) for the job as stored, at `now`."""
+        stored = backup_utils.get_job(job["id"])
+        return (status.job_status(stored, now).state,
+                [item.label for item in attention.attention_items([stored], now)],
+                [picked["id"] for picked in catchup.select_catchup_jobs([stored], now)])
+
+    # 1. a good scheduled run: protected everywhere, nothing said
+    assert cli.run_backup_job_cli(job["id"]) == 0
+    now = datetime.now(UTC)
+    assert readers(now) == ("protected", [], []) and toasts == []
+
+    # 2. the source vanishes: one toast, the banner shows it, the catch-up leaves it
+    #    to the next calendar run (its last good backup is fresh)
+    (source / "a.txt").unlink()
+    source.rmdir()
+    assert cli.run_backup_job_cli(job["id"]) == 1
+    assert [title for title, _ in toasts] == ["Safekeep: Docs needs attention"]
+    assert os.sep not in toasts[0][1] and "src" in toasts[0][1]       # the folder's name, not its path
+    assert readers(now) == ("failed", ["Failed"], [])
+
+    # 3. the source is back but the backup drive is unplugged: waiting, quiet
+    source.mkdir()
+    (source / "a.txt").write_text("alpha", encoding="utf-8")
+    stored = backup_utils.get_job(job["id"])
+    stored["target"] = "Q:\\gate8-not-a-drive\\dst" if os.name == "nt" else "/nonexistent-gate8/dst"
+    backup_utils.save_job(stored)
+    assert cli.run_backup_job_cli(job["id"]) == 1
+    assert len(toasts) == 1                                           # no second toast
+    assert readers(now) == ("waiting_for_drive", [], [])
+
+    # 4. ten days later the drive is still away: the banner says so, the catch-up
+    #    picks the job but skips it without writing a result
+    later = now + 10 * D
+    state, labels, picked = readers(later)
+    assert state == "waiting_for_drive" and picked == [job["id"]]
+    assert labels == ["Overdue by 9 days, drive not connected"]
+    before = json.dumps(backup_utils.get_job(job["id"]), sort_keys=True)
+    said = []
+    assert catchup.catch_up(backup_utils.load_jobs(), later,
+                            lambda j: pytest.fail("ran a job whose drive is away"), said.append) == 0
+    assert said[0].startswith("Skipped (drive not connected)")
+    assert json.dumps(backup_utils.get_job(job["id"]), sort_keys=True) == before
+
+
 # --- (2) the table of outcomes -----------------------------------------------------------
 
 @pytest.mark.parametrize("label, result, title_end", [
