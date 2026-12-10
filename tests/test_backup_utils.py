@@ -1,13 +1,13 @@
 # tests/test_backup_utils.py
 # Coverage for utils/backup_utils.py -- job storage, the versioned copy,
-# retention pruning, the changes-since comparison, restore, and the schtasks
-# argument builder.
+# retention pruning, the changes-since comparison, restore, and the scheduler
+# helpers.
 #
 # JOBS_FILE is monkeypatched to tmp_path so a test run never touches the real
 # user's backup_jobs.json.
 #
-# The schtasks calls are tested through `schtasks_args`, which builds the
-# argv without running it. Registering a real scheduled task from a test
+# The Windows task definition (formerly `schtasks_args`) and its registration are
+# tested in tests/test_task_xml.py. Registering a real scheduled task from a test
 # would leave one behind on the machine running the suite.
 import json
 import os
@@ -366,28 +366,6 @@ def test_job_command_invokes_the_headless_cli_flag(monkeypatch):
     assert backup_utils.job_command("abc123").startswith("C:\\Python\\python.exe ")  # not
 
 
-def test_schtasks_args_for_a_daily_job():
-    job = backup_utils.new_job("n", "s", "t", schedule="daily", at="07:30")
-    args = backup_utils.schtasks_args(job)
-    assert args[:2] == ["schtasks", "/create"]
-    assert args[args.index("/sc") + 1] == "DAILY"
-    assert args[args.index("/st") + 1] == "07:30"
-    assert args[args.index("/tn") + 1] == backup_utils.task_name(job["id"])
-    assert "/f" in args  # replace an existing task rather than failing
-
-
-def test_schtasks_args_for_a_weekly_job_names_a_day():
-    job = backup_utils.new_job("n", "s", "t", schedule="weekly")
-    args = backup_utils.schtasks_args(job)
-    assert args[args.index("/sc") + 1] == "WEEKLY"
-    assert args[args.index("/d") + 1] == "MON"
-
-
-def test_schtasks_args_is_none_for_a_manual_job():
-    job = backup_utils.new_job("n", "s", "t", schedule="manual")
-    assert backup_utils.schtasks_args(job) is None
-
-
 @pytest.mark.skipif(os.name != "nt", reason="the schtasks branch of register_task runs on Windows only")
 def test_register_task_removes_any_task_for_a_job_switched_to_manual(monkeypatch):
     removed = []
@@ -460,7 +438,7 @@ def test_launchd_plist_carries_the_scheduled_time():
 def test_launchd_weekly_pins_the_same_day_windows_does():
     plist = backup_utils.launchd_plist(
         {"id": "abc", "schedule": "weekly", "at": "20:00"})
-    # schtasks_args uses MON; launchd numbers Monday as 1. The two platforms
+    # The Windows task pins Monday (scheduler.WINDOWS_WEEKLY_DAY); launchd numbers Monday as 1. The two platforms
     # disagreeing about which day "weekly" means would be a silent bug.
     assert f"<key>Weekday</key><integer>{backup_utils.LAUNCHD_MONDAY}</integer>" in plist
     assert backup_utils.LAUNCHD_MONDAY == 1

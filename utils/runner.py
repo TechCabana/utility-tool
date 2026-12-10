@@ -20,7 +20,7 @@ from utils.copying import (BackupAborted, SourceUnavailable, TargetWriteFailed,
                            _writing, copy_tree, walk_tree)
 from utils.fs_utils import long_path, plain_error, remove_file
 from utils.jobs_store import job_verify_mode
-from utils.preflight import _preflight_and_sweep, target_volume
+from utils.preflight import TARGET_MISSING_PREFIX, _preflight_and_sweep, target_volume
 from utils.verify import _quick_verify
 from utils.versions import (MANIFEST_VERSION, VERSION_FORMAT, _discard, is_sanity_drop,
                             is_verified, job_root, latest_version, manifest_path,
@@ -550,6 +550,10 @@ def _run_job(job: Dict,
     problem, sweep = _preflight_and_sweep(job)
     if problem:
         result = {"ok": False, "message": problem}
+        if problem.startswith(TARGET_MISSING_PREFIX):
+            # The backup drive is simply not connected: a state, not a fault
+            # (`utils/status.py` shows "Waiting for drive", not "Failed").
+            result["cause"] = "target_unavailable"
     else:
         began: Dict = {}   # filled by `_backup` once it has marked the job
         try:

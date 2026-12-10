@@ -48,7 +48,7 @@ local folders, with real progress feedback, and a stored version can be restored
 | --- | --- |
 | Backup jobs: one source folder copied into a new timestamped version folder under a target on every run | Cloud targets, accounts, sync, or any network access |
 | Keeping the last N versions per job and deleting older ones | Block-level or disk-image backups |
-| Scheduling a job daily or weekly through Windows Task Scheduler; a scheduled run opens no window | macOS scheduling is written but has never run on a Mac |
+| Scheduling a job daily or weekly through Windows Task Scheduler; a scheduled run opens no window; a PC that was off at the time catches up when you sign in | macOS scheduling is written but has never run on a Mac |
 | A Restore table showing each job's last backup and how much has changed since | Restoring over the live source folder; a restore always lands in a new folder |
 | Windows and macOS, run from source or packaged with PyInstaller | An installer/updater; PyInstaller output is a raw binary only |
 
@@ -120,6 +120,94 @@ in place as a safety copy. It also re-registers each scheduled job as `Safekeep_
 deletes the old `UtilityTool_Backup_<id>` task only once the new one has registered; if that
 fails, the old task keeps running and the app says so. Settings (theme, last tab) carry over too.
 The logic is in `utils/migrate.py`.
+
+**How a scheduled job runs on Windows.** Each daily or weekly job is registered as the task
+`Safekeep_Backup_<id>`, as the signed-in user with least privilege and no stored password (so
+it runs only while you are signed in). Its settings are fixed, and are what make "I start my
+machine and the backup happens" hold:
+
+| Setting | Value | Effect |
+| --- | --- | --- |
+| Start when available | on | a start missed because the PC was off or asleep runs once the PC is back |
+| Start on battery / stop on battery | allowed / not stopped | a laptop on battery still backs up, and unplugging mid-run does not kill the copy |
+| Execution time limit | none | Windows' default 72-hour limit never cuts off a very large first backup |
+| Wake the PC to run | off | a sleeping PC is not woken; the missed start runs when it is next on |
+| Two runs at once | ignored | a second start while one runs does nothing (the per-job lock backs this up) |
+
+Weekly jobs run on Monday. **A task registered by an older build keeps Windows' old defaults
+(no catch-up, no battery) until that job is saved again in the app**, because saving
+re-registers it; nothing rewrites existing tasks on its own, except that the first start after
+upgrading from UtilityTool re-registers every scheduled job as described above. macOS is
+unchanged: launchd already runs a missed calendar start when the Mac wakes (unverified on a
+Mac, like the rest of the launchd path).
+
+**Catching up at sign-in.** `StartWhenAvailable` is Windows' own rule for a missed start (the
+table above; how it behaves across a full power-off has not been checked here), and it cannot
+help a job whose task was never registered or never fired. So Safekeep does not rely on it alone
+and also registers
+ONE per-user task, `Safekeep_CatchUp`, that runs `main.py --catch-up` two minutes after you
+sign in (the delay is the task's own, so a catch-up does not compete with the desktop starting).
+It has the same principal and settings as a job's task (your account, least privilege, no stored
+password, on battery, no time limit). It is created when the first scheduled job is saved and
+removed with the last one (deleting the job, or switching it to manual), and the app re-checks
+it every time it starts, which also gives jobs scheduled by an older build their catch-up.
+Nothing is created while every job is manual.
+
+What it runs: every scheduled job whose last good backup is older than its interval plus the
+same grace "Overdue" uses (so the Backup page and the catch-up always agree: a daily job after
+26 h 24 min, a weekly one after 7 d 16 h 48 min), one after another through exactly the run a
+scheduled task makes (same pre-flight, first-run pre-check, warnings and automatic test restore),
+with the run log's `trigger` set to `catchup`. A scheduled job that has never produced a backup
+is run too. Never run by it: manual jobs, a job that is running now, a job inside its interval,
+and a job whose latest attempt failed while it has no good backup at all (that is a fault for you
+to fix, not one to repeat at every sign-in). A job whose backup drive is not connected is skipped
+and not run, so the catch-up never writes a failure over the job's last result just because the
+drive was unplugged; a job that is already running is skipped too. One job failing does not stop
+the others, and only one catch-up runs at a time (a second one exits 4). It prints one line per
+job ("Caught up", "Skipped (drive not connected)", "Skipped (already running)", "Failed") and a
+summary. On macOS the same thing is a per-user launchd agent, `com.techcabana.safekeep.catchup`,
+with `RunAtLoad` (no delay is available); written but never run on a Mac, like the rest of the
+launchd path. Linux has no scheduler here, so there is no sign-in task.
+
+**Failures are loud.** A scheduled backup runs with nobody at the machine, so a failure used to
+print one line and exit 1 where no one looks. Two things now make it visible:
+
+- **A Windows notification from the run itself.** When a scheduled run or a sign-in catch-up ends,
+  Safekeep raises one notification if the backup **failed** (or the job reads Interrupted), or
+  **finished but skipped files**. It names the backup and the reason in one line ("Safekeep: Family
+  photos needs attention" / "The last backup failed: The drive is full. The last good backup was 2
+  days ago."; "Safekeep: Docs finished with a note" / "3 files were not copied: a.txt, b.txt and 1 more."),
+  with file names only and no folder paths, at most 200 characters. It is raised by the run's own
+  process, so **the app does not need to be open**. Nothing is raised for a good backup, for the quiet
+  notes (files that changed while copying, shortcuts not followed, a held clean-up), for a backup you
+  cancelled, for one refused because it was already running, or for a drive that is simply not
+  connected (that is normal for a removable drive; once its last good backup is past the Overdue
+  threshold the banner below shows it, as "Overdue by ..., drive not connected"). A backup you start with Back up now in the window raises none either: you are looking at it.
+  A catch-up raises at most three, and folds the rest into one "N more backups need attention".
+  It costs no dependency: a short Windows PowerShell script shows the toast, and the backup's name and
+  reason are handed to it in environment variables, never written into the command or the script, so a
+  hostile folder or file name cannot run anything. It can never change a run: the exit code and
+  every printed line are the same with or without it, a missing PowerShell or a failure is one line
+  in `logs/notify.log` (no names), and `SAFEKEEP_NO_NOTIFY=1` switches it off. The toast shows
+  "Windows PowerShell" as its source (it borrows that program's registration so Safekeep writes nothing to the
+  registry). macOS uses `osascript` and Linux does nothing; the macOS path has never been run on a Mac. To see one
+  now: `python -c "from utils.notify import notify; print(notify('Safekeep test', 'This is a test notification.'))"`
+  (prints `True` once it has been handed to Windows). The tests never raise a real notification; a
+  toast on a real desktop has not been looked at yet.
+- **A banner across the top of the window.** If any backup has Failed, been Interrupted or gone Overdue,
+  the window shows one line on every page, "Family photos needs attention: The last backup failed: ..." or,
+  for several, "3 backups need attention: A (Failed), B (Overdue by 4 days), and C (Failed)" (three names
+  at most, then "and N more"; hover for every reason). It has **no close button**: it stays until the
+  condition clears and goes by itself. Never run, Not verified, a cancelled run, a running backup and
+  a drive that is not connected while its backup is still inside the Overdue threshold do not raise
+  it; a drive missing for longer does, as "Overdue by ..., drive not connected". **Back up now** switches to the Backup page and runs the affected
+  backups one after another through the page's own Run (the same lock and progress; never two at once;
+  it waits for an operation already under way, and is greyed with "A backup is already running"
+  meanwhile). It is judged when the window opens, after every run, save and removal, and every five
+  minutes (a backup goes Overdue with the clock, not with an event). It never reads a backup drive
+  itself: it uses the job's own record and the version list the Backup page last read, so on a fresh
+  start a job from a build older than `last_finished_utc` may not show until the Backup page has loaded
+  once. Not yet looked at on a real display.
 
 ### Everyday use
 
@@ -288,6 +376,31 @@ verified one. A close that comes
 after the copy was checked and kept, while older versions are being removed, waits for that
 step to finish and records the backup as made.
 
+**One protection status per backup.** On the Backup page, the coloured word under each job's
+name answers "is my data protected right now?", with one plain sentence on hover saying why; the
+**Status** column still says what the last run did ("OK, 1 skipped", "Cancelled").
+They can differ, which is the point: a daily job that last ran ten days ago reads
+"OK" under Status and "Overdue" under its name. The words come from one function
+(`utils/status.py`, `job_status`), which the other screens are meant to read too.
+
+| Protection | Meaning |
+| --- | --- |
+| **Protected** (green) | The last good backup is inside its schedule and its manifest says it was checked. A **manual-only** job is also "Protected" when checked, in the neutral style, and its sentence says how old the backup is: nobody schedules it, so it is never Overdue. |
+| **Overdue** (amber) | A scheduled job whose last good backup is older than its interval plus a grace period, with how long past due and the date of that backup. |
+| **Failed** (red) | The last attempt failed or was interrupted, with the reason; the sentence also says when the last good backup was. |
+| **Not verified** (amber) | The newest backup has no completed check (verification is off for the job, or it predates checksum lists), so it may not restore. |
+| **Never run** (neutral) | No backup has finished yet. |
+| **Waiting for drive** (amber) | The last attempt failed only because the backup drive was not connected (`target_unavailable`): normal for a removable drive, so not red. A full drive, a path that is too long, a different drive in its place, or a vanished source stay Failed. |
+| **Running** (neutral) | A backup is under way now. |
+
+"Overdue" means more than one **interval** (a day for daily, seven days for weekly) plus a
+**grace** of the larger of two hours and a tenth of the interval, so a daily job turns
+Overdue 26 h 24 min after its last good backup and a weekly one after 7 d 16 h 48 min; a
+laptop that was asleep at 20:00 and catches up at logon is not flagged in between. The last
+good backup time is the job's `last_finished_utc` (the checksum list's own finish time when
+that is missing, the last run time for a job from an older build). A run you cancelled does
+not change any of this: the job is judged as if it had not happened, with one added sentence.
+
 ---
 
 ## Architecture
@@ -335,7 +448,10 @@ flowchart LR
    sidebar buttons.
 2. In `tabs/backup_tab.py`, the user adds a job (name, source, target, schedule, versions to
    keep). Saving it writes `backup_jobs.json` and registers a Windows scheduled task whose
-   action is `main.py --run-backup-job <id>`, a headless path that opens no window.
+   action is `main.py --run-backup-job <id>`, a headless path that opens no window. The task is
+   created from an XML definition (`schtasks /create /xml`, built by `task_xml` in
+   `utils/scheduler.py`), not from `/sc` and `/st` switches, because only a definition can set
+   the options below.
 3. Run Now, Restore and the changes-since measurement each start a `QThread` running
    `BackupWorker`, which calls the pure functions in `utils/backup_utils.py` and emits progress
    signals the tab renders as a progress bar.
@@ -376,7 +492,8 @@ flowchart LR
    larger backup" on the job, or `main.py --release-hold <id>`); a failed run does not clear
    it, and a low-space failure says it is in force.
    Every run appends one line to `logs/<job id>.jsonl` in the
-   app-data folder (the newest 200 are kept); a test restore appends one line of its own
+   app-data folder (the newest 200 are kept; its `trigger` says how it started: `manual` for the
+   Run button, `scheduled` for a calendar task, `catchup` for the sign-in catch-up); a test restore appends one line of its own
    (outcome `restore_test_passed`, `restore_test_failed` or `restore_test_skipped`, with counts
    and up to five relative names, never a path). Only one run of a job happens at a time (a lock file in the app-data folder); a
    second one, such as the scheduled task firing during a manual run, is refused and the
@@ -390,6 +507,7 @@ flowchart LR
    | `main.py --precheck-job <id>` | 0 nothing to fix, 5 any problem found (even files that would only be skipped), 2 no such job, 3 jobs file damaged |
    | `main.py --release-hold <id>` | 0 released or nothing to release, 1 could not be saved, 2 no such job, 3 jobs file damaged, 4 job is running |
    | `main.py --test-restore <id>` | 0 passed, 5 a sampled file did not match, 6 cannot be tested, 2 no such job, 3 jobs file damaged, 4 job is running |
+   | `main.py --catch-up` | 0 nothing was due, or everything was caught up or skipped, 1 at least one catch-up backup failed, 3 jobs file damaged, 4 another catch-up is already running (2 is not used; extra arguments print the usage and exit 2) |
 
    A job's first unattended run, if it was never checked, is pre-checked once it holds the
    job's lock; the check only warns and never stops the run.
@@ -448,6 +566,7 @@ One JSON file (`backup_jobs.json`) holding a list of jobs, in the shape
 | `target_volume` | string | The target drive's volume id, recorded on save or first run; a run onto a different drive is refused |
 | `verify` | string | `full` (default: re-read every copied file), `quick` (all sizes, a sample of hashes) or `off`; a missing or unknown value runs as `full` |
 | `last_result` | string | The last run's real outcome: `ok`, `ok_skipped`, `ok_changed`, `ok_links` or `ok_pruning_held` (all successes; a run that left several things behind stores the highest-ranked one: pruning held, then skipped, changed, shortcuts), `cancelled` (a run the person stopped, by closing the app mid-run or through the abort the Backup tab's worker raises: not a success and not a failure, and it writes no version; a job saved by an older build holds `failed: Backup cancelled` for the same thing and is displayed as Cancelled without its file being rewritten), `failed: <message>`, or `interrupted: started <time> and never finished` (a run that began and was killed or crashed before it recorded a result; `last_run` is then when it began). The word is the headline; `last_skipped`, `last_changed`, `last_links` and `last_pruning_held` below carry every count and name. Jobs saved by older builds hold a plain `ok` beside those fields and display the same |
+| `last_cause` | string | Why the last run failed, as the engine's own code (`no_space`, `target_unavailable`, `path_too_long`, `file_too_large`, `no_permission`, `target_write_failed`, `source_unavailable`, `source_incomplete`); `""` after an ok or a cancelled run, and for a failure that had no code. Only a failed run stores one; saving the job form never touches it. `target_unavailable` (the backup drive was not connected) is what makes the job's protection status read "Waiting for drive". A job from an older build has no such field: a stored message that is exactly the engine's own "drive not connected" sentence is read the same way, and nothing else is guessed |
 | `running` | object | Present only while a run is under way, or after one died: `{since, pid, start_time, stamp, token}`, written just before copying and removed when the run records its outcome. A marker whose process is gone is shown as "Interrupted" and recorded as `interrupted` in `last_result` and the run log. Do not edit it by hand |
 | `last_skipped`, `last_skipped_sample` | int, list | Files the last run could not read, and up to five of their names; 0 and empty after a clean, a failed or a cancelled run |
 | `last_changed`, `last_changed_sample` | int, list | Files the last run kept although they were still changing while they were copied (marked `"changed": true` in the checksum list), and up to five of their paths from the source root; 0 and empty after a clean, a failed or a cancelled run |
@@ -486,6 +605,7 @@ utility-tool/
 │   ├── backup_tab.py       backup jobs table, Restore table, job dialog, worker thread
 │   └── settings_tab.py     appearance (theme) and about
 ├── widgets/               reusable Qt widgets shared across tabs
+│   ├── attention_banner.py the banner across the top of the window: what needs attention, and Back up now
 │   ├── common.py           page header, card, ConfirmDialog, EmptyState
 │   ├── icons.py            SVG -> QIcon, recoloured per theme
 │   └── motion.py           the one fade, reduced-motion aware
@@ -500,17 +620,24 @@ utility-tool/
 │   ├── restore_test.py     test restore: restore a random sample to a temp folder, re-read it, compare with the manifest
 │   ├── runner.py           run_job and changes-since
 │   ├── runlog.py           per-job run log, one JSON line per run, newest 200 kept
+│   ├── attention.py        which backups the window's banner is for (Failed, Interrupted, Overdue) and its words, read from status.py
+│   ├── catchup.py          which overdue scheduled jobs the sign-in catch-up runs, and how it walks them
+│   ├── notify.py           the Windows notification a failed or leaky scheduled run raises (PowerShell toast; text passed in the environment, never in the script)
+│   ├── status.py           one protection status per job (Protected, Overdue, Failed, ...), the schedule's "due" rule, plain-language durations
 │   ├── scheduler.py        Windows Task Scheduler and macOS launchd registration
 │   ├── activity.py         short log of recent runs shown on Home
 │   ├── fs_utils.py         app-data path, symlink/junction test, byte formatting
 │   ├── locks.py            cross-process lock files: one run per job, one writer of the jobs file
 │   └── migrate.py          one-time copy of data, tasks and settings from the UtilityTool name
 └── tests/                 pytest suite over utils/ and styles/ (Qt-free layer only, see Testing)
-    ├── conftest.py         keeps every test's jobs file, locks and run logs out of the real app-data folder (APPDATA on Windows, HOME and XDG_CONFIG_HOME elsewhere, asserted at session start); switches the automatic test restore off except in test_restore_test.py; clears read-only marks under the temp folder when the session ends
+    ├── conftest.py         keeps every test's jobs file, locks and run logs out of the real app-data folder (APPDATA on Windows, HOME and XDG_CONFIG_HOME elsewhere, asserted at session start); switches the automatic test restore off except in test_restore_test.py; switches desktop notifications off for the whole session (`SAFEKEEP_NO_NOTIFY`, inherited by child processes) and makes the one place that would launch PowerShell fail any test that reaches it; fails any test that reaches the real `schtasks` or `launchctl` (the scheduler's one process call is a guard); clears read-only marks under the temp folder when the session ends
     ├── helpers.py          clears or reads the read-only mark on files inside finished versions; the app-data folder a headless child process uses
     ├── test_backup_utils.py
     ├── test_activity.py
     ├── test_cancelled_outcome.py
+    ├── test_attention.py       which states raise the banner (failed, interrupted, overdue; not waiting for drive, never run, cancelled, not verified), its one-, two-, three- and many-job words, no disk read, junk
+    ├── test_catchup.py         the sign-in catch-up: exactly the overdue scheduled jobs are selected, each runs through run_job and is recorded with trigger `catchup`, a busy job or missing drive is skipped, exit codes, the one-at-a-time lock, one real `main.py --catch-up` process
+    ├── test_catchup_task.py    the logon task definition (trigger, user, delay, principal, settings, action, golden XML), sync_catchup_task on Windows/macOS/Linux with schtasks and launchctl stubbed
     ├── test_changed_during_copy.py
     ├── test_clock_change.py
     ├── test_close_midrun.py
@@ -527,6 +654,8 @@ utility-tool/
     ├── test_migrate.py
     ├── test_precheck.py
     ├── test_preflight.py
+    ├── test_protection_column.py   the Backup page's protection chip: placement, style, reason on hover, re-judged at the tab's clock
+    ├── test_ui_jobs_width.py       the jobs table fits the 940x620 minimum window, both themes
     ├── test_read_only_versions.py
     ├── test_release_hold.py
     ├── test_restore_candidates.py
@@ -539,10 +668,17 @@ utility-tool/
     ├── test_sanity_guard.py
     ├── test_skipped_status.py
     ├── test_source_vanishes.py
+    ├── test_status.py          every protection state, precedence row and boundary from fixed jobs and a fixed `now`; `last_cause` stored and cleared
+    ├── test_notify.py          what raises a notification and what does not (failed, interrupted, skipped files; not ok, cancelled, drive missing, busy, manual), the cap of three per catch-up, a broken notifier changes no exit code or output, the command line is constant and hostile text lives only in the environment, the PowerShell script parses and its XML builder neutralises hostile text (Windows), macOS argv, no real notification ever
     ├── test_stored_outcome_word.py
     ├── test_sweep.py
     ├── test_target_failures.py
+    ├── test_task_xml.py        the Windows task definition (battery, missed-start, trigger, action, escaping, golden XML) and register_task, with schtasks stubbed
     ├── test_tokens.py
+    ├── test_ui_attention.py    the real window's banner: shown for a failed, interrupted or overdue job and not for the others, on every page, no dismiss control, clears by itself, Back up now (one job, several one after another, waits while busy), keyboard, themes, wrapping at 940 px
+    ├── test_ui_catchup.py      the real Backup page keeps the catch-up task in step with the job list (add, edit to manual, delete) through the harness's scheduler recorder
+    ├── test_ui_smoke.py
+    ├── ui_harness.py           not a test: the isolation fixture the UI smoke test (and later UI tests) boot the real app with
     ├── test_utc_order.py
     ├── test_verify.py
     └── test_verify_modes.py
@@ -567,13 +703,12 @@ utility-tool/
 pytest tests/
 ```
 
-Covers mainly the Qt-free layer (`utils/backup_utils.py` and the modules it re-exports, `utils/precheck.py`, `utils/restore_test.py`, `utils/runlog.py`, `utils/locks.py`, `utils/activity.py`,
+Covers mainly the Qt-free layer (`utils/backup_utils.py` and the modules it re-exports, `utils/precheck.py`, `utils/restore_test.py`, `utils/runlog.py`, `utils/status.py`, `utils/locks.py`, `utils/activity.py`,
 `utils/fs_utils.py`, `utils/migrate.py` and the design tokens in `styles/tokens.py`), using real `tmp_path` files;
 the scheduler, free space and volume identity are injected rather than touched. Every test
-passes; a full run takes several minutes (about six on a Windows desktop), since several tests wait a second for a distinct version stamp and some start real processes. A few tests drive parts of the Backup screen offscreen (its pre-check, release and interrupted-run paths), but most of the Qt-driven `tabs/` layer (including the Backup screen's
-worker thread and UI) has no automated coverage and stays manually
+passes; a full run takes several minutes (about six on a Windows desktop), since several tests wait a second for a distinct version stamp and some start real processes. Many tests drive the real Backup screen offscreen (its pre-check, release, interrupted-run, restore and close-mid-run paths), but how the screens look and lay out stays manually
 verified, per the [Verify](#4-verify) and [If it does not work](#if-it-does-not-work) steps
-above.
+above. `tests/test_ui_smoke.py` is the headless UI smoke test: it boots the whole app through `main.main()` on Qt's `offscreen` platform and drives it from the real event loop (the sidebar, adding and running a job on the real worker thread to a verified version, the damaged-jobs-file notice with Add disabled, both themes), on top of `tests/ui_harness.py`, the isolation fixture that future UI tests should use: every `QSettings` becomes a temp ini file, the OS scheduler is a recorder that refuses any task the test did not create, and the test fails if the real app-data folders or `HKCU\Software\TechCabana` changed. It skips itself where Qt has no `offscreen` platform plugin.
 
 **Continuous integration.** `.github/workflows/tests.yml` runs `python -m pytest tests/ -q` on
 `windows-latest` and `macos-latest`, each on Python 3.10 and 3.12, for every push to `main` and

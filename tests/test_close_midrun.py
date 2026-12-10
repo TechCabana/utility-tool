@@ -130,7 +130,8 @@ def reopen(job):
     # Cancelled (card bricnEaC) is neutral `Hint`, not a Status* style, so it is
     # picked out by its text as well.
     label = [l for l in backup_tab.JobRow(stored(job)).findChildren(QtWidgets.QLabel)
-             if l.objectName().startswith("Status") or l.text() == "Cancelled"]
+             if (l.objectName().startswith("Status") or l.text() == "Cancelled")
+             and l.property("chip") != "protection"]
     assert len(label) == 1, [(l.objectName(), l.text()) for l in label]
     return label[0], stored(job)
 

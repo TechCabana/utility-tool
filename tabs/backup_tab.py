@@ -8,13 +8,14 @@ a sidebar page of its own.
 """
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
 from PySide6 import QtWidgets, QtCore, QtGui
 from PySide6.QtCore import Qt
 
-from utils import backup_utils, precheck
+from utils import backup_utils, precheck, status as protection_status
 from utils.fs_utils import human_size, long_path, short_when
 from widgets.common import (ConfirmDialog, ElidedLabel, EmptyState, PageHeader,
                             add_field, divider, icon_button, section,
@@ -455,14 +456,10 @@ class PrecheckDialog(QtWidgets.QDialog):
 # v4 rule 3 was raised about.
 #
 # The minimum widths are what stop a long path from crushing the other columns
-# to a single elided character. The page's QScrollArea keeps its horizontal
-# scrollbar policy at the Qt default (as-needed) rather than switching it off
-# outright, because at the app's documented minimum
-# window (940x620) this table's real minimum still runs a few px past the
-# viewport even with four columns and tightened row spacing (measured
-# 2026-09-12: ~8px). Closing that outright means shrinking a column below
-# this table, or the shared Card/IconButton padding used everywhere in the
-# app; both are real tradeoffs an owner should make, not a layout tweak.
+# to a single elided character. The page's horizontal scrollbar is switched off
+# (see `_build_backup`), so these plus the row's spacing and its three buttons
+# must fit the viewport of the app's 940x620 minimum window: anything wider is
+# cut off, not scrolled to. tests/test_ui_jobs_width.py holds that.
 #
 # Four columns, not six. Source and Target used to be columns of their own,
 # and their minimum widths plus three text buttons summed wider than the app's
@@ -470,9 +467,23 @@ class PrecheckDialog(QtWidgets.QDialog):
 # was cut off, and the prose above the table was clipped mid-sentence. The two
 # paths now sit on a second line inside the Job cell, where they have the full
 # row width to elide into, and the row's three actions are icon buttons.
+#
+# The one protection chip from `utils/status.py` (card yKqZkEXM: Protected,
+# Overdue, Failed, Not verified, Never run, Waiting for drive; its reason on
+# hover) sits in the Job cell, under the name. It had a column of its own, which
+# made the table wider than the minimum window. "Status" is still what the LAST
+# RUN did and its notes ("OK, 1 skipped", "Cancelled"). The two answer different
+# questions: "is my data protected?" and "what happened last time?". Status's
+# 80 px is its longest word ("Interrupted:"), which a narrower floor clips.
 JOB_COLUMNS = (
-    ("Job", 5, 180), ("Schedule", 3, 92), ("Status", 2, 62), ("Last run", 3, 96),
+    ("Job", 5, 160), ("Schedule", 3, 88), ("Status", 2, 80), ("Last run", 3, 88),
 )
+
+# Protection severity (`status.Status.severity`) -> the existing label styles. No
+# new colour: green, amber and red are StatusOk / StatusWarn / StatusError, and
+# neutral is Hint, the style "Never run" already uses.
+PROTECTION_STYLES = {"ok": "StatusOk", "warn": "StatusWarn", "error": "StatusError",
+                     "info": "Hint"}
 JOB_ACTION_WIDTH = 108
 
 RESTORE_COLUMNS = (
@@ -523,7 +534,7 @@ def _tail(path: str, segments: int = 2) -> str:
 
 
 class JobRow(QtWidgets.QWidget):
-    """One configured backup job: the six columns plus its three actions.
+    """One configured backup job: its columns plus its three actions.
 
     Source and Target elide rather than wrap -- see `ElidedLabel` for why a
     wrapped path breaks this particular layout and no other in the app.
@@ -533,10 +544,18 @@ class JobRow(QtWidgets.QWidget):
     remove_requested = QtCore.Signal(dict)
     release_hold_requested = QtCore.Signal(dict)
 
-    def __init__(self, job: dict):
+    def __init__(self, job: dict, protection=None):
+        """`protection` is the job's `status.Status`, worked out by the caller
+        (the tab passes the version data it read off the UI thread, and its own
+        clock); without one it is derived here from the job's own record alone,
+        with no disk read and the real clock."""
         super().__init__()
         self.setObjectName("CardBody")
         self.job = job
+        if protection is None:
+            protection = protection_status.job_status(
+                job, datetime.now(timezone.utc), versions=[])
+        self.protection = protection
 
         # The columns are one line; a job whose pruning is held gets a second
         # line under them with the way out (card QnFM2GMZ), so a row without a
@@ -560,7 +579,7 @@ class JobRow(QtWidgets.QWidget):
 
         status, style = self._status(job)
         cells = [
-            (self._identity(job), None),
+            (self._identity(job, self._protection_chip(job, protection)), None),
             (self._hint(backup_utils.schedule_label(job)), None),
             (self._hint(status), style),
             (self._data(self._last_run(job)), None),
@@ -646,8 +665,9 @@ class JobRow(QtWidgets.QWidget):
         label.setObjectName("DataMuted")
         return label
 
-    def _identity(self, job: dict) -> QtWidgets.QWidget:
-        """The Job cell: the name, and under it where it reads and writes.
+    def _identity(self, job: dict, chip: QtWidgets.QLabel) -> QtWidgets.QWidget:
+        """The Job cell: the name, the protection chip, and where it reads and
+        writes.
 
         Source and Target keep their own labels rather than being joined into
         one arrow string -- DESIGN.md v4 rule 4 records the owner asking for
@@ -659,12 +679,16 @@ class JobRow(QtWidgets.QWidget):
         column = QtWidgets.QVBoxLayout(host)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(2)
+        # Packed in the middle of a tall row (a long status), so the chip stays
+        # visibly attached to the name it belongs to.
+        column.setAlignment(Qt.AlignVCenter)
 
         # Elided, not wrapped: a job name is user-supplied, so it can be one
         # long unbroken string and blow the column out exactly as a path does.
         name = ElidedLabel(job.get("name", "(unnamed)"))
         name.setToolTip(job.get("name", ""))
         column.addWidget(name)
+        column.addWidget(chip)
 
         for caption, value in (("From", job.get("source", "")), ("To", job.get("target", ""))):
             line = QtWidgets.QWidget()
@@ -683,6 +707,20 @@ class JobRow(QtWidgets.QWidget):
     def _hint(self, value: str) -> QtWidgets.QLabel:
         label = self._text(value)
         label.setObjectName("Hint")
+        return label
+
+    def _protection_chip(self, job: dict, protection) -> QtWidgets.QLabel:
+        """The protection chip: the one status word, coloured by its severity,
+        with the plain-language reason as its tooltip and accessible description
+        (so a screen reader says the same thing the pointer shows). Tagged with
+        the `chip` property so it can be told from the last-run Status cell, which
+        reuses the same Status* styles."""
+        label = self._text(protection.label)
+        label.setObjectName(PROTECTION_STYLES.get(protection.severity, "Hint"))
+        label.setProperty("chip", "protection")
+        label.setToolTip(protection.reason)
+        label.setAccessibleName(f"{job.get('name', 'Job')}: {protection.label}")
+        label.setAccessibleDescription(protection.reason)
         return label
 
     def _path(self, value: str) -> QtWidgets.QLabel:
@@ -960,6 +998,15 @@ class BackupTab(QtWidgets.QWidget):
     nested in each job row.
     """
 
+    # Card QEKju5pw: what the window's attention banner listens to. `busy_changed`
+    # is True when an operation (a backup, a restore, a measurement) starts and
+    # False once the tab is idle again, i.e. after the run's own remeasure; the
+    # banner disables "Back up now" on it and runs its next queued backup on the
+    # False. `jobs_refreshed` follows every rebuild of the tables (a run, a save,
+    # a removal, the page opening), the one place the stored jobs change under it.
+    busy_changed = QtCore.Signal(bool)
+    jobs_refreshed = QtCore.Signal()
+
     def __init__(self):
         super().__init__()
         self.home = str(Path.home())
@@ -971,6 +1018,11 @@ class BackupTab(QtWidgets.QWidget):
         self.backup_worker: Optional[BackupWorker] = None
         self.jobs: List[dict] = []
         self._changes: dict = {}
+        # job id -> `versions.ordered_summaries(job)`, read by the changes worker
+        # (never on the UI thread: a target on a dead network share can block). A
+        # job not in here yet is judged from its own record (`status.job_status`
+        # with an empty version list), and re-judged when the worker reports.
+        self._versions: dict = {}
         # True while the jobs file is damaged: the tables are replaced by a
         # notice, and nothing may be written until it is restored.
         self._jobs_damaged = False
@@ -1003,6 +1055,18 @@ class BackupTab(QtWidgets.QWidget):
         app = QtWidgets.QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
+
+    def now(self) -> datetime:
+        """The moment the protection chips are judged at (aware UTC). A seam: a
+        test replaces it to pin "ten days later" without touching the clock."""
+        return datetime.now(timezone.utc)
+
+    def cached_versions(self, job_id) -> list:
+        """The version list the changes worker last read for `job_id`, or [] when
+        it has not read one yet. Never touches the disk: the banner calls this on
+        the UI thread, and `[]` makes `status.job_status` judge from the job's own
+        record, as the protection chips do before the worker has reported."""
+        return self._versions.get(job_id, [])
 
     def showEvent(self, event):
         """Load the jobs and measure their drift the first time Backup opens.
@@ -1264,7 +1328,10 @@ class BackupTab(QtWidgets.QWidget):
             # A hairline between rows but not after the last one.
             if index:
                 self.jobs_layout.addWidget(divider())
-            row = JobRow(job)
+            # Judged again on every rebuild (a run, an edit, the page opening):
+            # protection only changes over hours or on a run, so no timer.
+            row = JobRow(job, protection_status.job_status(
+                job, self.now(), versions=self._versions.get(job.get("id"), [])))
             row.run_requested.connect(self.run_backup_job)
             row.edit_requested.connect(self.edit_backup_job)
             row.remove_requested.connect(self.remove_backup_job)
@@ -1283,6 +1350,7 @@ class BackupTab(QtWidgets.QWidget):
             row.edit_requested.connect(self.edit_backup_job)
             self.restore_layout.addWidget(row)
         self._set_backup_controls(enabled=self.backup_thread is None)
+        self.jobs_refreshed.emit()
 
     def _show_jobs_damaged(self, exc: "backup_utils.JobsFileCorrupt"):
         """Swap both tables for the damaged-file notice and say why."""
@@ -1299,6 +1367,7 @@ class BackupTab(QtWidgets.QWidget):
         self.start_empty_btn.setVisible(not exc.has_backup)
         self._set_backup_controls(enabled=self.backup_thread is None)
         self._say(str(exc), ok=False)
+        self.jobs_refreshed.emit()
 
     def restore_jobs_file(self):
         """Put the last good copy of the jobs file back, then reload."""
@@ -1487,20 +1556,29 @@ class BackupTab(QtWidgets.QWidget):
             self._say(f"\"{job['name']}\" was not saved: {exc}", ok=False)
             return
         ok, detail = backup_utils.sync_task(job)
+        # Card 2YDbtx5z: the one sign-in catch-up task exists exactly while a
+        # scheduled job does, so every save (a new job, an edit, a switch to or
+        # from manual) re-syncs it. The job's own task is the primary one: a
+        # catch-up that could not be set up never fails the save, it only adds a
+        # sentence; on success nothing is added.
+        catchup_ok, catchup_detail = backup_utils.sync_catchup_task()
+        manual = job.get("schedule") == "manual"
         message = f"{verb} job \"{job['name']}\"."
-        if job.get("schedule") == "manual":
+        if manual:
             message += " It runs only when you press Run Now."
         elif ok:
-            message += f" Registered with {backup_utils.scheduler_name()}."
+            message += f" {backup_utils.registered_sentence()}"
         else:
             message += f" It could not be scheduled: {detail}"
-        self._say(message, ok=ok or job.get("schedule") == "manual")
+        if not catchup_ok:
+            message += f" The catch-up at sign-in could not be set up: {catchup_detail}"
+        self._say(message, ok=(ok and catchup_ok) or manual)
         self.refresh_backup()
         # Card 104: check the job against its drive before its first night.
         # The save line rides across the check and the remeasure after it
         # (`_backup_notice`); a clean tree adds no dialog.
         self._backup_notice = message
-        self._backup_notice_warn = not (ok or job.get("schedule") == "manual")
+        self._backup_notice_warn = not ((ok and catchup_ok) or manual)
         self._precheck(job, lambda _report: self.refresh_changes())
 
     def remove_backup_job(self, job: dict):
@@ -1532,24 +1610,30 @@ class BackupTab(QtWidgets.QWidget):
                       f"list: {exc}", ok=False)
             return
         self._changes.pop(job["id"], None)
+        # Card 2YDbtx5z: the last scheduled job going takes the catch-up task
+        # with it (read from the jobs file as it is now, after the removal).
+        catchup_ok, catchup_detail = backup_utils.sync_catchup_task()
         name = job.get("name")
+        good = True
         if job.get("schedule") == "manual":
             # A manual job never had a scheduled task to begin with, so
             # unregister_task's result says nothing about a real failure --
             # don't claim a task was removed that was never registered.
-            self._say(f"Removed job \"{name}\".")
+            text = f"Removed job \"{name}\"."
         elif task_ok:
-            self._say(f"Removed job \"{name}\" and its scheduled task.")
+            text = f"Removed job \"{name}\" and its scheduled task."
         else:
             # unregister_task's own "nothing to remove" case would also
             # report False, but a scheduled job (checked above) should have
             # had a task -- surface the failure instead of quietly claiming
             # removal, so a stray Task Scheduler entry doesn't go unnoticed.
-            self._say(
-                f"Removed job \"{name}\", but its Windows scheduled task "
-                f"could not be removed: {task_detail}. Check Task Scheduler.",
-                ok=False,
-            )
+            text = (f"Removed job \"{name}\", but its Windows scheduled task "
+                    f"could not be removed: {task_detail}. Check Task Scheduler.")
+            good = False
+        if not catchup_ok:
+            text += f" The catch-up at sign-in could not be updated: {catchup_detail}"
+            good = False
+        self._say(text, ok=good)
         self.refresh_backup()
 
     def _precheck(self, job: dict, then, run_text: str = "", check_open: bool = True):
@@ -1747,12 +1831,19 @@ class BackupTab(QtWidgets.QWidget):
 
         def work(progress, abort, _phase):
             measured = {}
+            read = {}
             for index, job in enumerate(jobs, 1):
                 if abort():
                     break
                 progress(index, len(jobs))
                 measured[job["id"]] = backup_utils.changes_since(job, None, abort)
-            return {"ok": True, "message": "", "changes": measured}
+                # The protection chips' version data, read here with the rest of
+                # the disk work (one tail read per version).
+                try:
+                    read[job["id"]] = backup_utils.ordered_summaries(job)
+                except (KeyError, TypeError, OSError):
+                    read[job["id"]] = []
+            return {"ok": True, "message": "", "changes": measured, "versions": read}
 
         self._start_backup("Checking what has changed since each backup...",
                            work, self._finish_changes)
@@ -1783,6 +1874,7 @@ class BackupTab(QtWidgets.QWidget):
         self.backup_worker.finished.connect(self.on_backup_finished)
         self.backup_thread.started.connect(self.backup_worker.run)
         self.backup_thread.start()
+        self.busy_changed.emit(True)
 
     def on_backup_progress(self, done: int, total: int):
         self.backup_bar.setRange(0, total)
@@ -1812,6 +1904,10 @@ class BackupTab(QtWidgets.QWidget):
         if self._remeasure:
             self._remeasure = False
             self.refresh_changes()
+        if self.backup_thread is None:
+            # Idle: nothing started behind this one (a pre-check's run, the
+            # remeasure) -- the banner's queued backup may go now.
+            self.busy_changed.emit(False)
 
     def _finish_run(self, job: dict, result: dict):
         """Record the run, then queue a remeasure of what changed since it.
@@ -1860,6 +1956,7 @@ class BackupTab(QtWidgets.QWidget):
 
     def _finish_changes(self, result: dict):
         self._changes.update(result.get("changes", {}))
+        self._versions.update(result.get("versions", {}))
         notice, self._backup_notice = self._backup_notice, ""
         warn, self._backup_notice_warn = self._backup_notice_warn, False
         if notice:

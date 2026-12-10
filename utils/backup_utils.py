@@ -52,7 +52,7 @@ from utils.versions import (  # noqa: F401
     restore_version, _rmtree,
     SANITY_DROP_FRACTION, sanity_baseline, sanity_drop_baseline, _STAMP, SWEEP_MAX_AGE_DAYS, sweep_stale, verified_versions, verify_mode, version_datetime, VERSION_FORMAT,
     version_names, version_path, _VERSION_RE, version_when,
-    ordered_versions, protect_version, utc_stamp, version_order_key,
+    ordered_summaries, ordered_versions, protect_version, utc_stamp, version_order_key,
 )
 from utils.copying import (  # noqa: F401
     BackupAborted, CHUNK, copy_tree, _copy_windows_attributes, _ERRNO_CAUSES,
@@ -79,9 +79,11 @@ from utils.runner import (  # noqa: F401
     settle_interrupted,
 )
 from utils.scheduler import (  # noqa: F401
-    job_argv, job_command, _launchctl, _launchd_domain, _launchd_exists, launchd_label,
+    job_argv, job_command, job_command_parts, _launchctl, _launchd_domain, _launchd_exists, launchd_label,
     LAUNCHD_MONDAY, launchd_plist, launchd_plist_path, LAUNCHD_PREFIX,
     _launchd_register, _launchd_unregister, LEGACY_LAUNCHD_PREFIX, LEGACY_TASK_PREFIX,
-    _NO_WINDOW, register_task, _run, schedule_label, scheduler_name, schtasks_args,
-    list_scheduled_tasks, sync_task, task_exists, task_name, TASK_PREFIX, unregister_task, _xml_escape,
+    _NO_WINDOW, register_task, registered_sentence, _run, schedule_label, scheduler_name,
+    list_scheduled_tasks, sync_task, task_exists, task_name, task_xml, TASK_PREFIX, unregister_task, _xml_escape,
+    CATCHUP_TASK_NAME, catchup_task_xml, register_catchup_task, sync_catchup_task,
+    unregister_catchup_task,
 )

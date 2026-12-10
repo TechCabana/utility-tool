@@ -135,7 +135,8 @@ def status_cell(tab, job):
     assert len(rows) == 1
     texts = {"Cancelled", "Failed", "OK", "Never run"}
     found = [l for l in rows[0].findChildren(QtWidgets.QLabel)
-             if l.text() in texts or l.text().startswith(("OK,", "Interrupted"))]
+             if (l.text() in texts or l.text().startswith(("OK,", "Interrupted")))
+             and l.property("chip") != "protection"]
     assert len(found) == 1, [(l.objectName(), l.text()) for l in found]
     return found[0]
 

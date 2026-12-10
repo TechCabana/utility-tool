@@ -18,14 +18,23 @@ import pytest
 # is APPDATA; on macOS and Linux `app_dir()` is built from the home folder
 # (`~/Library/Application Support/Safekeep`, `~/.config/Safekeep`), which APPDATA
 # does not move, so HOME (and XDG_CONFIG_HOME, which Qt reads on Linux) go to the
-# same throwaway folder. The launchd plist path (`~/Library/LaunchAgents`) is
-# under HOME too, so a test that registers a task cannot reach the real one.
+# same throwaway folder. Windows reads `~` from USERPROFILE, which stays as it is
+# (the UI harness and others need the real one to prove it was not touched), so the
+# launchd plist paths are redirected on their own below.
 _SESSION_APPDATA = tempfile.mkdtemp(prefix="safekeep-tests-")
 os.environ["APPDATA"] = _SESSION_APPDATA
 if os.name != "nt":
     os.environ["HOME"] = _SESSION_APPDATA
     os.environ["XDG_CONFIG_HOME"] = os.path.join(_SESSION_APPDATA, ".config")
 atexit.register(shutil.rmtree, _SESSION_APPDATA, ignore_errors=True)
+
+# Card QEKju5pw: NO test may raise a real desktop notification. Many tests run a
+# failing job through `main._run_headless_job` (in this process or in a child
+# `python main.py --run-backup-job`), and a failed scheduled run notifies. The
+# kill switch is an environment variable so a child process inherits it; the
+# notifier's own tests remove it for one test at a time and replace the one
+# process-spawning seam (see `no_real_notification` below).
+os.environ["SAFEKEEP_NO_NOTIFY"] = "1"
 
 
 def _inside(path: str, root: str) -> bool:
@@ -47,9 +56,89 @@ assert _inside(_resolved, _SESSION_APPDATA), (
 if os.name != "nt":
     assert _inside(os.path.expanduser("~"), _SESSION_APPDATA), os.path.expanduser("~")
 
-from utils import copying, jobs_store, restore_test, runlog  # noqa: E402
+from utils import copying, jobs_store, restore_test, runlog, scheduler  # noqa: E402
 
 assert _inside(jobs_store.JOBS_FILE, _SESSION_APPDATA), jobs_store.JOBS_FILE
+
+# The macOS branch of the scheduler writes its plist BEFORE it calls launchctl, so
+# the process guard further down cannot stop a file landing in the real
+# `~/Library/LaunchAgents` (it happened on Windows, from a harness that forced the
+# branch). Any plist path under the real `~/Library` goes to the session's throwaway
+# folder instead; a test that points `expanduser` at its own folder is left alone.
+# Replaced once, on the module, so a test's `monkeypatch.undo()` cannot remove it.
+_REAL_LIBRARY = os.path.join(os.path.expanduser("~"), "Library")
+_LAUNCH_AGENTS = os.path.join(_SESSION_APPDATA, "LaunchAgents")
+
+
+def _away_from_the_real_home(real_path_function):
+    """`real_path_function`, with a result under the real `~/Library` redirected."""
+    def redirected(*args, **kwargs):
+        path = real_path_function(*args, **kwargs)
+        if _inside(path, _REAL_LIBRARY):
+            return os.path.join(_LAUNCH_AGENTS, os.path.basename(path))
+        return path
+    return redirected
+
+
+for _name in ("launchd_plist_path", "launchd_catchup_plist_path"):
+    setattr(scheduler, _name, _away_from_the_real_home(getattr(scheduler, _name)))
+
+
+@pytest.fixture(autouse=True)
+def no_real_notification(monkeypatch):
+    """Second line of defence behind the kill switch above: the one place the
+    notifier spawns a process (`utils.notify._run_process`) fails the test if it
+    is ever reached, so an unset switch or a test that clears it by mistake
+    raises an error instead of a toast on the owner's desktop. A test of the
+    notifier replaces it with a recorder of its own."""
+    from utils import notify
+
+    attempts = []
+
+    def refuse(argv, env, timeout):
+        # Recorded AND raised: `notify` swallows every exception (by design), so
+        # raising alone would let the attempt pass unnoticed; the teardown fails.
+        attempts.append(list(argv[:1]))
+        raise AssertionError(f"a test tried to launch a real notification: {argv[:1]}")
+    monkeypatch.setattr(notify, "_run_process", refuse)
+    yield
+    assert attempts == [], f"a test launched a real notification: {attempts}"
+
+
+class _SchedulerProcessGuard:
+    """Stands in for `utils.scheduler.subprocess`: every attribute is the real
+    module's except `run`, which records the attempt and raises."""
+
+    def __init__(self, real, attempts):
+        self._real, self._attempts = real, attempts
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def run(self, args, *_args, **_kwargs):
+        """Refuse to spawn `schtasks` / `launchctl`; remember who asked."""
+        self._attempts.append(list(args)[:4])
+        raise AssertionError(f"a test reached the real OS scheduler: {list(args)[:4]}")
+
+
+@pytest.fixture(autouse=True)
+def no_real_scheduler(monkeypatch):
+    """No test may reach the REAL `schtasks` or `launchctl` (review gate, batch 8).
+
+    Tests stub `utils.scheduler._run` (schtasks), but `register_task`,
+    `sync_catchup_task` and friends take the launchd branch on a Mac, where a
+    `_run` stub is never reached and `launchctl bootout gui/<uid> <label>` runs for
+    real -- the HOME redirect above moves the plist files, not the launchd domain,
+    so it would unload the owner's own agent. This guard sits under BOTH branches,
+    on the one module attribute they spawn through. Recorded AND raised, because
+    `sync_catchup_task` swallows every exception by contract; the teardown fails.
+    A test that stubs `_run` / `_launchctl` never reaches it."""
+    from utils import scheduler
+
+    attempts = []
+    monkeypatch.setattr(scheduler, "subprocess", _SchedulerProcessGuard(scheduler.subprocess, attempts))
+    yield
+    assert attempts == [], f"a test reached the real OS scheduler: {attempts}"
 
 
 @pytest.fixture(autouse=True)

@@ -250,6 +250,14 @@ def _ordered(job: Dict) -> List[Tuple[str, Optional[Dict]]]:
     return entries
 
 
+def ordered_summaries(job: Dict) -> List[Tuple[str, Optional[Dict]]]:
+    """`(stamp, trailer summary or None)` for every version of `job`, oldest
+    first: the public form of `_ordered`, for a caller (the status model) that
+    needs the newest version's finish time and verified flag and wants to read
+    the manifests ONCE, off the UI thread, and hand the result in."""
+    return _ordered(job)
+
+
 def ordered_versions(job: Dict) -> List[str]:
     """Version stamps of `job`, oldest first by recorded UTC finish time, with
     the fallback rule above. THE chronological order: latest_version, restore,
